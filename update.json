@@ -1,7 +1,7 @@
 {
   "name": "tigr-mmdb",
   "description": "MaxMind DB (.mmdb) reader: file-backed ranged reads with a page cache, record sizes 24/28/32, IPv4 and IPv6 trees, all data types, safe on damaged files.",
-  "latest": "v0.1.2",
+  "latest": "v0.2.0",
   "versions": {
     "v0.1.2": {
       "url": "https://github.com/conkiubebong/tigr-mmdb/releases/download/v0.1.2/tigr-mmdb-v0.1.2.zip",
@@ -10,6 +10,14 @@
         "tigr-bytesutil": "v0.1.5"
       },
       "sha256": "b455fb7b76d9a8c6da31d4036c080f28d3e5f6ca166049638867550338a572fc"
+    },
+    "v0.2.0": {
+      "url": "https://github.com/conkiubebong/tigr-mmdb/releases/download/v0.2.0/tigr-mmdb-v0.2.0.zip",
+      "sha256": "e2ef882bc94442a5ef2941413b0197c2b72fd1e2e466fc2b5cd0c2824dbd0707",
+      "date": "2026-12-12",
+      "dependencies": {
+        "tigr-bytesutil": "v0.1.5"
+      }
     }
   },
   "imports": [
