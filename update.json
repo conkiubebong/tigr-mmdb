@@ -1,0 +1,22 @@
+{
+  "name": "tigr-mmdb",
+  "description": "Read 24-bit MaxMind DB search trees from caller-supplied byte ranges.",
+  "latest": "v0.1.2",
+  "versions": {
+    "v0.1.2": {
+      "url": "https://github.com/conkiubebong/tigr-mmdb/releases/download/v0.1.2/tigr-mmdb-v0.1.2.zip",
+      "date": "2026-12-11",
+      "dependencies": {
+        "tigr-bytesutil": "v0.1.5"
+      },
+      "sha256": "b455fb7b76d9a8c6da31d4036c080f28d3e5f6ca166049638867550338a572fc"
+    }
+  },
+  "imports": [
+    "mmdb"
+  ],
+  "verified_targets": [
+    "windows-x64",
+    "linux-x64"
+  ]
+}

@@ -1,0 +1,8 @@
+from mmdb import table_add, read_hex, mmdb_metadata_json
+
+# One empty MMDB map, constructed without external database bytes.
+table_add(0, 1, "e0")
+assert read_hex(0, 1) == "e0"
+assert read_hex(0, 2) == ""
+assert mmdb_metadata_json(0) == "{}"
+print("MMDB synthetic checks passed")

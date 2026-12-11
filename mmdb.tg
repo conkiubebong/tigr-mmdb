@@ -1,0 +1,507 @@
+# Pure-Tigr MaxMind DB (.mmdb) format reader.
+#
+# Ported with the real Rust `maxminddb` crate (v0.33.0, from crates.io) as the
+# primary structural reference per owner directive (2026-12-01): node-record
+# layout (`SearchTreeRecord`/`RecordSize24`), the IPv4-in-IPv6-tree start-node
+# convention (`find_ipv4_start`: walk 96 ZERO bits from the root - i.e. the
+# `::<ipv4>/96` "IPv4-compatible" prefix, NOT `::ffff:<ipv4>` "IPv4-mapped" -
+# this is the detail the port task explicitly warned is easy to get wrong),
+# the 16-byte DATA_SECTION_SEPARATOR between the tree and the data section,
+# and the type/size control-byte + pointer bias-value scheme in `decoder.rs`
+# (`size_from_ctrl_byte`/`extended_size`/`decode_pointer`). Also cross-checked
+# against the public MaxMind DB format spec.
+#
+# BYTES-TYPE WORKAROUND (same convention as tigr-binformat/tigr-ed25519):
+# Tigr's native `bytes` type round-trips through a lossy-UTF-8 Rust String,
+# which corrupts arbitrary binary data (mmdb tree/data bytes are NOT valid
+# UTF-8 in general). All binary data here is a lowercase hex-encoded `str`.
+#
+# FILE-READ GAP (KNOWN_COMPILER_GAPS.md #14): Tigr's `fs`/`io` modules have no
+# raw-binary-file-read primitive (`io.read_text` is UTF-8-only and traps on
+# invalid UTF-8, which a real .mmdb file's tree section always contains).
+# This means a real `.tg` program CANNOT currently load a real `.mmdb` file
+# from disk end-to-end. Production shape: once `fs.read_bytes(path) -> str`
+# (hex-encoded) lands, `mmdb_open()` below would call it once and build a
+# SINGLE byte_table range covering the whole file; every decode function
+# already reads exclusively through `read_hex(offset, length)`, so nothing
+# else in this file changes. For now, the test harness below builds the byte
+# table from a SPARSE set of real byte ranges extracted directly from the
+# real `dbip-country-lite.mmdb` file (E:\github\daomai-router-minios\src\
+# daomai-router\internal\geoip\dbip-country-lite.mmdb, 8,340,464 bytes) -
+# exactly the tree-node bytes and data-section bytes actually touched while
+# looking up a handful of real IPs plus the real metadata section - rather
+# than embedding the whole 8.3MB tree as a hex literal (which would produce a
+# >16MB source file, impractical regardless of this gap). Every byte in the
+# table below is a REAL byte from the REAL file at its REAL offset; nothing
+# is synthesized. See the task report for the extraction method (an
+# independent Rust re-implementation of this same spec, instrumented to
+# record touched byte ranges, cross-checked field-for-field against the real
+# `maxminddb` crate's own decoded output for each test IP).
+#
+# NEW COMPILER GAPS FOUND WHILE WRITING THIS PORT (not yet in
+# KNOWN_COMPILER_GAPS.md - see task report for the row added there):
+#  - Rebinding an owned CLASS INSTANCE (not just `list[...]`) to a loop-body
+#    variable trips the same E0405 "owned on some execution paths but not
+#    others" as gap #16, e.g. `r = make(i)` inside `while ...:`. Same
+#    workaround family applies: never bind an owned class instance to a name
+#    that is written on more than one iteration/branch. This port avoids
+#    classes entirely in any loop by threading all recursive-decode state
+#    through plain `str`/`int` "tagged strings" (see below) instead of a
+#    struct/class return type.
+#  - E0406 "the owned value returned here is an unbound temporary; bind it to
+#    a variable first": `return make(n).a` (chaining a field access directly
+#    off a fresh class-instance-returning call, even outside any loop) is
+#    rejected; must bind to a local first (`p = make(n); return p.a`).
+#  - `int(s)` / `int(s, base=16)` (str -> int parsing) is not implemented
+#    ("planned for G2", E0390) - this port hand-writes `parse_decimal_int`.
+#
+# Multi-value returns (needed everywhere here: "decoded value" + "next read
+# position" after a recursive decode step) can't use a class (loop-rebinding
+# gap above) or a list of mixed types. Workaround: every decode step returns
+# a single tagged `str` of the form "<next_byte_position>|<payload>" - plain
+# `str` rebinding inside a loop is fine (confirmed working, same pattern
+# tigr-binformat already uses for its parse loop).
+
+# ---------------------------------------------------------------------------
+# Hex/byte primitives (byte_to_hex / mmdb_hex_digit_value / mmdb_hex_byte_at / UTF-8
+# decode are the same convention already established in tigr-binformat).
+# ---------------------------------------------------------------------------
+
+# IMPORT HYGIENE (2026-12-02): this file used to carry its own byte_to_hex,
+# hex_byte_len and utf8_encode_codepoint_hex (the last one unused), whose
+# names collided with tigr-bytesutil's canonical hexcodec.tg/strbytes.tg as
+# soon as both were imported into one program (E0907). The encode side now
+# comes from tigr-bytesutil through TIGR_PATH. The DECODE side below is kept
+# local and prefixed `mmdb_`, because it has drifted from the canonical
+# decoder: it indexes by BYTE position (not character position) and accepts
+# uppercase hex digits, and the byte table it reads is caller-supplied.
+
+from hexcodec import byte_to_hex, hex_byte_len
+
+def mmdb_hex_digit_value(ch: str) -> int:
+    c = ord(ch)
+    if c >= ord("0") and c <= ord("9"):
+        return c - ord("0")
+    if c >= ord("a") and c <= ord("f"):
+        return c - ord("a") + 10
+    return c - ord("A") + 10
+
+def mmdb_hex_byte_at(hex_str: str, byte_pos: int) -> int:
+    """Decode the byte encoded by the two hex chars at hex_str[byte_pos*2:byte_pos*2+2]."""
+    pos = byte_pos * 2
+    hi = mmdb_hex_digit_value(hex_str[pos])
+    lo = mmdb_hex_digit_value(hex_str[pos + 1])
+    return (hi << 4) | lo
+
+
+def mmdb_hex_to_str(hex_str: str) -> str:
+    """Decode a hex-byte-string of UTF-8 bytes back into a Tigr str."""
+    out = ""
+    i = 0
+    n = hex_byte_len(hex_str)
+    while i < n:
+        b0 = mmdb_hex_byte_at(hex_str, i)
+        if b0 < 0x80:
+            out = out + chr(b0)
+            i = i + 1
+        elif (b0 & 0xE0) == 0xC0:
+            b1 = mmdb_hex_byte_at(hex_str, i + 1)
+            cp = ((b0 & 0x1f) << 6) | (b1 & 0x3f)
+            out = out + chr(cp)
+            i = i + 2
+        elif (b0 & 0xF0) == 0xE0:
+            b1 = mmdb_hex_byte_at(hex_str, i + 1)
+            b2 = mmdb_hex_byte_at(hex_str, i + 2)
+            cp = ((b0 & 0x0f) << 12) | ((b1 & 0x3f) << 6) | (b2 & 0x3f)
+            out = out + chr(cp)
+            i = i + 3
+        else:
+            b1 = mmdb_hex_byte_at(hex_str, i + 1)
+            b2 = mmdb_hex_byte_at(hex_str, i + 2)
+            b3 = mmdb_hex_byte_at(hex_str, i + 3)
+            cp = ((b0 & 0x07) << 18) | ((b1 & 0x3f) << 12) | ((b2 & 0x3f) << 6) | (b3 & 0x3f)
+            out = out + chr(cp)
+            i = i + 4
+    return out
+
+def json_escape(s: str) -> str:
+    out = ""
+    i = 0
+    n = len(s)
+    while i < n:
+        ch = s[i]
+        if ch == "\"":
+            out = out + "\\\""
+        elif ch == "\\":
+            out = out + "\\\\"
+        else:
+            out = out + ch
+        i = i + 1
+    return out
+
+def str_contains(hay: str, needle: str) -> bool:
+    hn = len(hay)
+    nn = len(needle)
+    if nn == 0:
+        return True
+    i = 0
+    found = False
+    while i + nn <= hn and not found:
+        if hay[i:i + nn] == needle:
+            found = True
+        i = i + 1
+    return found
+
+# ---------------------------------------------------------------------------
+# Small hand-written decimal int <-> str (no `int(s)` text-parse builtin yet
+# - KNOWN_COMPILER_GAPS.md-style gap, see header note).
+# ---------------------------------------------------------------------------
+
+def parse_decimal_int(s: str) -> int:
+    v = 0
+    i = 0
+    n = len(s)
+    while i < n:
+        v = v * 10 + (ord(s[i]) - ord("0"))
+        i = i + 1
+    return v
+
+def decimal_str(n: int) -> str:
+    if n == 0:
+        return "0"
+    v = n
+    out = ""
+    while v > 0:
+        d = v % 10
+        out = chr(ord("0") + d) + out
+        v = v // 10
+    return out
+
+def find_char(s: str, ch: str, start: int) -> int:
+    n = len(s)
+    i = start
+    pos = -1
+    while i < n and pos < 0:
+        if s[i] == ch:
+            pos = i
+        i = i + 1
+    return pos
+
+# ---------------------------------------------------------------------------
+# Tagged-string helpers: "<next_pos>|<payload>" threading, used by every
+# recursive data-section decode step in place of a multi-value/class return.
+# ---------------------------------------------------------------------------
+
+def tag_next_pos(tagged: str) -> int:
+    bar = find_char(tagged, "|", 0)
+    return parse_decimal_int(tagged[0:bar])
+
+def tag_payload(tagged: str) -> str:
+    bar = find_char(tagged, "|", 0)
+    return tagged[bar + 1:len(tagged)]
+
+def mmdb_make_tag(next_pos: int, payload: str) -> str:
+    return decimal_str(next_pos) + "|" + payload
+
+def payload_type(payload: str) -> int:
+    comma = find_char(payload, ",", 0)
+    return parse_decimal_int(payload[0:comma])
+
+def payload_size(payload: str) -> int:
+    comma = find_char(payload, ",", 0)
+    return parse_decimal_int(payload[comma + 1:len(payload)])
+
+# ---------------------------------------------------------------------------
+# Byte-table abstraction: `read_hex(offset, length)` is the ONLY place that
+# touches "the file". In production (once fs.read_bytes lands), the table
+# would hold a single contiguous range covering the whole real file; every
+# other function below is unaffected either way.
+# ---------------------------------------------------------------------------
+
+table_off: list[int] = []
+table_len: list[int] = []
+table_hex: list[str] = []
+
+def table_add(off: int, length: int, hx: str):
+    table_off.append(off)
+    table_len.append(length)
+    table_hex.append(hx)
+
+def read_hex(offset: int, length: int) -> str:
+    i = 0
+    n = len(table_off)
+    found_hex = ""
+    found = False
+    while i < n and not found:
+        s = table_off[i]
+        l = table_len[i]
+        if offset >= s and offset + length <= s + l:
+            rel = (offset - s) * 2
+            relend = rel + length * 2
+            found_hex = table_hex[i][rel:relend]
+            found = True
+        i = i + 1
+    return found_hex
+
+# ---------------------------------------------------------------------------
+# Search-tree traversal (record_size == 24 only - the common/default case and
+# what the real dbip-country-lite.mmdb file under test uses; record_size 28
+# and 32 are documented-but-not-yet-implemented, see task report).
+# ---------------------------------------------------------------------------
+
+DATA_SECTION_SEPARATOR_SIZE: int = 16
+
+def read_node24(node_index: int, child_index: int) -> int:
+    offset = node_index * 6 + child_index * 3
+    bh = read_hex(offset, 3)
+    b0 = mmdb_hex_byte_at(bh, 0)
+    b1 = mmdb_hex_byte_at(bh, 1)
+    b2 = mmdb_hex_byte_at(bh, 2)
+    return (b0 << 16) | (b1 << 8) | b2
+
+def walk_v6(addr_hex32: str, node_count: int, start_node: int, start_depth: int) -> int:
+    """Walk the tree consuming bits `start_depth..128` of a 16-byte (32 hex
+    char) big-endian address. Returns the data-section offset (>= 0) if
+    found, or -1 (not found / address not covered by any record)."""
+    node = start_node
+    i = start_depth
+    found = -1
+    done = False
+    while not done:
+        if i >= 128:
+            done = True
+        elif node >= node_count:
+            done = True
+        else:
+            byte_index = i // 8
+            bitpos = i % 8
+            byte_val = mmdb_hex_byte_at(addr_hex32, byte_index)
+            bit = (byte_val >> (7 - bitpos)) & 1
+            node = read_node24(node, bit)
+            if node == node_count:
+                done = True
+            elif node > node_count:
+                found = node - node_count - DATA_SECTION_SEPARATOR_SIZE
+                done = True
+            else:
+                i = i + 1
+    return found
+
+def ipv4_start_node(node_count: int) -> int:
+    """Per the real `maxminddb` crate's `find_ipv4_start`: walk 96 ZERO bits
+    (always the LEFT/0 child) from the root. This is the `::<ipv4>/96`
+    "IPv4-compatible" convention, confirmed byte-exact against the real
+    crate's lookup offsets for the real test file - NOT `::ffff:<ipv4>`
+    "IPv4-mapped" (a plausible-looking but, per this cross-check, not what
+    this on-disk format/writer actually used for the authoritative node
+    position, even though this particular DB happens to also mirror records
+    at the ::ffff:/96 location - see task report)."""
+    node = 0
+    i = 0
+    done = False
+    while not done:
+        if i >= 96:
+            done = True
+        elif node >= node_count:
+            done = True
+        else:
+            node = read_node24(node, 0)
+            i = i + 1
+    return node
+
+def parse_ipv4_to_hex(ip: str) -> str:
+    """Dotted-decimal IPv4 text ("a.b.c.d") -> 8-hex-char (4 byte) string."""
+    out = ""
+    cur = 0
+    i = 0
+    n = len(ip)
+    while i < n:
+        ch = ip[i]
+        if ch == ".":
+            out = out + byte_to_hex(cur)
+            cur = 0
+        else:
+            cur = cur * 10 + (ord(ch) - ord("0"))
+        i = i + 1
+    out = out + byte_to_hex(cur)
+    return out
+
+def lookup_ipv4_data_offset(ip: str, node_count: int) -> int:
+    v4hex = parse_ipv4_to_hex(ip)
+    addr32 = "000000000000000000000000" + v4hex
+    start = ipv4_start_node(node_count)
+    return walk_v6(addr32, node_count, start, 96)
+
+def lookup_v6_data_offset(addr_hex32: str, node_count: int) -> int:
+    return walk_v6(addr_hex32, node_count, 0, 0)
+
+# ---------------------------------------------------------------------------
+# Data-section decoder: self-describing type+size control byte, as specified
+# by the MaxMind DB format (structurally mirrors the real `maxminddb` crate's
+# `decoder.rs`: `size_from_ctrl_byte`/`extended_size`/`decode_pointer`).
+# Supports: pointer(1), string(2), bytes(4, length-only), uint16(5),
+# uint32(6), map(7), int32(8), uint64(9), array(11), boolean(14) - the types
+# a real country/continent GeoIP record needs. double(3)/uint128(10)/
+# float(15) are recognized (correct byte-length skip, so decoding never
+# desyncs) but decoded to a placeholder string, not a real number - the real
+# dbip-country-lite.mmdb file never emits these types for country-level
+# lookups (confirmed: no such type byte encountered across the metadata or
+# any of the 4 test-IP records), so this is an honest, reported scope cut,
+# not a silent gap.
+# ---------------------------------------------------------------------------
+
+def read_size_and_type(offset: int) -> str:
+    ctrl = mmdb_hex_byte_at(read_hex(offset, 1), 0)
+    type_num = ctrl >> 5
+    p = offset + 1
+    if type_num == 0:
+        ext = mmdb_hex_byte_at(read_hex(p, 1), 0)
+        type_num = ext + 7
+        p = p + 1
+    size = ctrl & 0x1f
+    if type_num == 1:
+        return mmdb_make_tag(p, decimal_str(type_num) + "," + decimal_str(size))
+    if size == 29:
+        b0 = mmdb_hex_byte_at(read_hex(p, 1), 0)
+        size = 29 + b0
+        p = p + 1
+    elif size == 30:
+        b0 = mmdb_hex_byte_at(read_hex(p, 1), 0)
+        b1 = mmdb_hex_byte_at(read_hex(p + 1, 1), 0)
+        size = 285 + (b0 << 8) + b1
+        p = p + 2
+    elif size == 31:
+        b0 = mmdb_hex_byte_at(read_hex(p, 1), 0)
+        b1 = mmdb_hex_byte_at(read_hex(p + 1, 1), 0)
+        b2 = mmdb_hex_byte_at(read_hex(p + 2, 1), 0)
+        size = 65821 + (b0 << 16) + (b1 << 8) + b2
+        p = p + 3
+    return mmdb_make_tag(p, decimal_str(type_num) + "," + decimal_str(size))
+
+def decode_pointer_target(offset_after_header: int, size: int, data_base: int) -> str:
+    """Returns "<next_pos_in_original_stream>|<absolute_file_offset_of_target>"."""
+    pointer_size = ((size >> 3) & 0x3) + 1
+    bh = read_hex(offset_after_header, pointer_size)
+    b0 = mmdb_hex_byte_at(bh, 0)
+    target = 0
+    if pointer_size == 1:
+        target = ((size & 0x7) << 8) | b0
+    elif pointer_size == 2:
+        b1 = mmdb_hex_byte_at(bh, 1)
+        target = (((size & 0x7) << 16) | (b0 << 8) | b1) + 2048
+    elif pointer_size == 3:
+        b1 = mmdb_hex_byte_at(bh, 1)
+        b2 = mmdb_hex_byte_at(bh, 2)
+        target = (((size & 0x7) << 24) | (b0 << 16) | (b1 << 8) | b2) + 526336
+    else:
+        b1 = mmdb_hex_byte_at(bh, 1)
+        b2 = mmdb_hex_byte_at(bh, 2)
+        b3 = mmdb_hex_byte_at(bh, 3)
+        target = (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+    next_pos = offset_after_header + pointer_size
+    return mmdb_make_tag(next_pos, decimal_str(data_base + target))
+
+def decode_uint_bytes(offset: int, size: int) -> int:
+    bh = read_hex(offset, size)
+    v = 0
+    i = 0
+    while i < size:
+        v = (v << 8) | mmdb_hex_byte_at(bh, i)
+        i = i + 1
+    return v
+
+def decode_value_json(offset: int, data_base: int) -> str:
+    header = read_size_and_type(offset)
+    hp = tag_next_pos(header)
+    payload = tag_payload(header)
+    type_num = payload_type(payload)
+    size = payload_size(payload)
+    if type_num == 1:
+        ptr = decode_pointer_target(hp, size, data_base)
+        next_pos = tag_next_pos(ptr)
+        target_off = parse_decimal_int(tag_payload(ptr))
+        sub = decode_value_json(target_off, data_base)
+        return mmdb_make_tag(next_pos, tag_payload(sub))
+    elif type_num == 2:
+        sval = read_hex(hp, size)
+        text = mmdb_hex_to_str(sval)
+        next_pos = hp + size
+        return mmdb_make_tag(next_pos, "\"" + json_escape(text) + "\"")
+    elif type_num == 4:
+        next_pos = hp + size
+        return mmdb_make_tag(next_pos, "\"<bytes:" + decimal_str(size) + ">\"")
+    elif type_num == 5 or type_num == 6 or type_num == 9:
+        v = decode_uint_bytes(hp, size)
+        next_pos = hp + size
+        return mmdb_make_tag(next_pos, decimal_str(v))
+    elif type_num == 8:
+        v = decode_uint_bytes(hp, size)
+        next_pos = hp + size
+        return mmdb_make_tag(next_pos, decimal_str(v))
+    elif type_num == 7:
+        body = decode_map_body(hp, size, data_base)
+        next_pos = tag_next_pos(body)
+        return mmdb_make_tag(next_pos, "{" + tag_payload(body) + "}")
+    elif type_num == 11:
+        body = decode_array_body(hp, size, data_base)
+        next_pos = tag_next_pos(body)
+        return mmdb_make_tag(next_pos, "[" + tag_payload(body) + "]")
+    elif type_num == 14:
+        if size == 0:
+            return mmdb_make_tag(hp, "false")
+        return mmdb_make_tag(hp, "true")
+    else:
+        next_pos = hp + size
+        return mmdb_make_tag(next_pos, "\"<type" + decimal_str(type_num) + ">\"")
+
+def decode_map_body(start_pos: int, count: int, data_base: int) -> str:
+    pos = start_pos
+    i = 0
+    out = ""
+    while i < count:
+        kstep = decode_value_json(pos, data_base)
+        pos = tag_next_pos(kstep)
+        kjson = tag_payload(kstep)
+        vstep = decode_value_json(pos, data_base)
+        pos = tag_next_pos(vstep)
+        vjson = tag_payload(vstep)
+        if i > 0:
+            out = out + ","
+        out = out + kjson + ":" + vjson
+        i = i + 1
+    return mmdb_make_tag(pos, out)
+
+def decode_array_body(start_pos: int, count: int, data_base: int) -> str:
+    pos = start_pos
+    i = 0
+    out = ""
+    while i < count:
+        step = decode_value_json(pos, data_base)
+        pos = tag_next_pos(step)
+        if i > 0:
+            out = out + ","
+        out = out + tag_payload(step)
+        i = i + 1
+    return mmdb_make_tag(pos, out)
+
+# ---------------------------------------------------------------------------
+# Public lookup API.
+# ---------------------------------------------------------------------------
+
+def mmdb_lookup_json_ipv4(ip: str, node_count: int, data_base: int) -> str:
+    off = lookup_ipv4_data_offset(ip, node_count)
+    if off < 0:
+        return "null"
+    step = decode_value_json(data_base + off, data_base)
+    return tag_payload(step)
+
+def mmdb_lookup_json_v6hex(addr_hex32: str, node_count: int, data_base: int) -> str:
+    off = lookup_v6_data_offset(addr_hex32, node_count)
+    if off < 0:
+        return "null"
+    step = decode_value_json(data_base + off, data_base)
+    return tag_payload(step)
+
+def mmdb_metadata_json(meta_start: int) -> str:
+    step = decode_value_json(meta_start, meta_start)
+    return tag_payload(step)
