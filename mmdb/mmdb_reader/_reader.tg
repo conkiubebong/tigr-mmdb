@@ -16,7 +16,7 @@ prefix lengths in the address family of the query, every data type, pointers (ch
 are bounded). Corrupt input never crashes: the reader sets `error` and returns empty results.
 """
 
-from mmdb_sys import sys_open_read, sys_size, sys_read_at, sys_close
+from mmdb.mmdb_sys import sys_open_read, sys_size, sys_read_at, sys_close
 from ._float import double_json, float32_json
 
 # Value kinds. The numbers are the MaxMind DB type numbers.
