@@ -4,6 +4,17 @@ Generated from the current .tg source tree for **tigr-mmdb**.
 
 - Distribution/import identifiers: `mmdb`
 
+## Capabilities
+
+Install with `daomai install tigr-mmdb`. Imports: `mmdb`. Dependencies: `tigr-bytesutil`. Verified targets: Windows x64 and Linux x64. See the [install commands and example](README.md#install-and-import).
+
+| Task | Public API | Source owner |
+| --- | --- | --- |
+| Register and read database byte ranges | `table_add`, `read_hex` | `mmdb.tg` |
+| Look up IPv4 or IPv6 records and decode metadata as JSON | `mmdb_lookup_json_ipv4`, `mmdb_lookup_json_v6hex`, `mmdb_metadata_json` | `mmdb.tg` |
+
+Uses trusted caller-supplied byte ranges, 24-bit nodes and one database per process. IPv4 lookups expect an IPv6 tree with the IPv4 subtree after 96 zero bits.
+
 ## Source ownership
 
 - `mmdb.tg`

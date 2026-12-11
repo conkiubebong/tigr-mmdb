@@ -2,6 +2,17 @@
 
 Read 24-bit MaxMind DB search trees and decode selected records to JSON from caller-supplied byte ranges.
 
+## Capabilities
+
+Install with `daomai install tigr-mmdb`. Imports: `mmdb`. Dependencies: `tigr-bytesutil`. Verified targets: Windows x64 and Linux x64. See the [install commands and example](#install-and-import).
+
+| Task | Public API | Source owner |
+| --- | --- | --- |
+| Register and read database byte ranges | `table_add`, `read_hex` | `mmdb.tg` |
+| Look up IPv4 or IPv6 records and decode metadata as JSON | `mmdb_lookup_json_ipv4`, `mmdb_lookup_json_v6hex`, `mmdb_metadata_json` | `mmdb.tg` |
+
+Uses trusted caller-supplied byte ranges, 24-bit nodes and one database per process. IPv4 lookups expect an IPv6 tree with the IPv4 subtree after 96 zero bits.
+
 ## Install and import
 
 ```sh
@@ -10,6 +21,8 @@ daomai install tigr-mmdb
 ```
 
 The `tigr-mmdb` distribution exposes `mmdb.tg` as `mmdb`. Supply trusted, complete byte ranges encoded as hex, along with the node count and the data section's starting offset. The library uses a process-wide range table, does not open files, and does not expose a reset operation. Use one database per process. The IPv4 traversal assumes an IPv6 tree with the IPv4-compatible subtree reached by walking 96 zero bits.
+
+Save as `app.tg` and run `daomai run app.tg`.
 
 ```tigr
 from mmdb import table_add, mmdb_metadata_json
