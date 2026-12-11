@@ -1,6 +1,6 @@
 {
   "name": "tigr-mmdb",
-  "description": "Read 24-bit MaxMind DB search trees from caller-supplied byte ranges.",
+  "description": "MaxMind DB (.mmdb) reader: file-backed ranged reads with a page cache, record sizes 24/28/32, IPv4 and IPv6 trees, all data types, safe on damaged files.",
   "latest": "v0.1.2",
   "versions": {
     "v0.1.2": {

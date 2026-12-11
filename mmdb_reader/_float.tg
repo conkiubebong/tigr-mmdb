@@ -1,0 +1,294 @@
+"""Shortest decimal text of IEEE-754 binary64 / binary32 values, in integer arithmetic only.
+
+The MaxMind DB `double` and `float` types are decoded from their bits and written the way Go's
+encoding/json writes them (shortest digits that read back to the same value, 'e' form below 1e-6
+and from 1e21). The Linux back end of DaoMai has no floating point yet, so nothing here uses a float:
+the digits come from the Steele-White / Burger-Dybvig free-format algorithm over big integers
+(base 10^9, little endian lists).
+
+    double_json(hi, lo)   hi and lo are the high and low 32 bits of the binary64 value
+    float32_json(bits)    the 32 bits of the binary32 value
+"""
+
+BN_BASE: int = 1000000000
+
+
+def bn_trim(a: list[int]) -> None:
+    while len(a) > 1 and a[len(a) - 1] == 0:
+        a.pop()
+
+
+def bn_from(x: int) -> list[int]:
+    a: list[int] = []
+    v: int = x
+    if v == 0:
+        a.append(0)
+    while v > 0:
+        a.append(v % BN_BASE)
+        v = v // BN_BASE
+    return a
+
+
+def bn_mul_small(a: list[int], k: int) -> None:
+    """a *= k in place (0 <= k < 10^9)."""
+    carry: int = 0
+    n: int = len(a)
+    for i in range(n):
+        cur: int = a[i] * k + carry
+        a[i] = cur % BN_BASE
+        carry = cur // BN_BASE
+    while carry > 0:
+        a.append(carry % BN_BASE)
+        carry = carry // BN_BASE
+    bn_trim(a)
+
+
+def bn_mul_pow2(a: list[int], e: int) -> None:
+    k: int = e
+    while k >= 29:
+        bn_mul_small(a, 536870912)
+        k -= 29
+    if k > 0:
+        bn_mul_small(a, 1 << k)
+
+
+def bn_mul_pow10(a: list[int], e: int) -> None:
+    k: int = e
+    while k >= 9:
+        bn_mul_small(a, 1000000000)
+        k -= 9
+    if k > 0:
+        p: int = 1
+        for _ in range(k):
+            p = p * 10
+        bn_mul_small(a, p)
+
+
+def bn_add(a: list[int], b: list[int]) -> None:
+    """a += b in place."""
+    carry: int = 0
+    n: int = len(a)
+    if len(b) > n:
+        n = len(b)
+    for i in range(n):
+        cur: int = carry
+        if i < len(a):
+            cur += a[i]
+        if i < len(b):
+            cur += b[i]
+        if i < len(a):
+            a[i] = cur % BN_BASE
+        else:
+            a.append(cur % BN_BASE)
+        carry = cur // BN_BASE
+    if carry > 0:
+        a.append(carry)
+
+
+def bn_sub(a: list[int], b: list[int]) -> None:
+    """a -= b in place (a >= b)."""
+    borrow: int = 0
+    for i in range(len(a)):
+        cur: int = a[i] - borrow
+        if i < len(b):
+            cur -= b[i]
+        if cur < 0:
+            cur += BN_BASE
+            borrow = 1
+        else:
+            borrow = 0
+        a[i] = cur
+    bn_trim(a)
+
+
+def bn_cmp(a: list[int], b: list[int]) -> int:
+    if len(a) != len(b):
+        if len(a) > len(b):
+            return 1
+        return -1
+    i: int = len(a) - 1
+    while i >= 0:
+        if a[i] != b[i]:
+            if a[i] > b[i]:
+                return 1
+            return -1
+        i -= 1
+    return 0
+
+
+def bn_copy(a: list[int]) -> list[int]:
+    return a[:]
+
+
+def _bit_length(x: int) -> int:
+    n: int = 0
+    v: int = x
+    while v > 0:
+        n += 1
+        v = v >> 1
+    return n
+
+
+def shortest_digits(f: int, e: int, p: int, min_e: int, kout: list[int]) -> str:
+    """Shortest decimal digits of f * 2^e (f has at most p bits; min_e is the smallest e of the format).
+
+    Returns the digits ("1", "314159", ...); kout[0] is set to k where value = 0.DIGITS * 10^k."""
+    even: bool = (f % 2) == 0
+    hidden: int = 1 << (p - 1)
+    r: list[int] = bn_from(f)
+    s: list[int] = bn_from(1)
+    mp: list[int] = bn_from(1)
+    mm: list[int] = bn_from(1)
+    if e >= 0:
+        if f != hidden:
+            bn_mul_pow2(r, e + 1)
+            bn_mul_small(s, 2)
+            bn_mul_pow2(mp, e)
+            bn_mul_pow2(mm, e)
+        else:
+            bn_mul_pow2(r, e + 2)
+            bn_mul_small(s, 4)
+            bn_mul_pow2(mp, e + 1)
+            bn_mul_pow2(mm, e)
+    else:
+        if e == min_e or f != hidden:
+            bn_mul_small(r, 2)
+            bn_mul_pow2(s, 1 - e)
+        else:
+            bn_mul_small(r, 4)
+            bn_mul_pow2(s, 2 - e)
+            bn_mul_small(mp, 2)
+    k: int = ((e + _bit_length(f) - 1) * 1233) // 4096 + 1
+    if k >= 0:
+        bn_mul_pow10(s, k)
+    else:
+        bn_mul_pow10(r, -k)
+        bn_mul_pow10(mp, -k)
+        bn_mul_pow10(mm, -k)
+    tmp: list[int] = bn_copy(r)
+    bn_add(tmp, mp)
+    c: int = bn_cmp(tmp, s)
+    too_low: bool = c > 0 or (c == 0 and even)
+    if too_low:
+        k += 1
+    else:
+        bn_mul_small(r, 10)
+        bn_mul_small(mp, 10)
+        bn_mul_small(mm, 10)
+    out: list[str] = []
+    going: bool = True
+    while going:
+        d: int = 0
+        while bn_cmp(r, s) >= 0:
+            bn_sub(r, s)
+            d += 1
+        c1: int = bn_cmp(r, mm)
+        tc1: bool = c1 < 0 or (c1 == 0 and even)
+        t2: list[int] = bn_copy(r)
+        bn_add(t2, mp)
+        c2: int = bn_cmp(t2, s)
+        tc2: bool = c2 > 0 or (c2 == 0 and even)
+        if not tc1 and not tc2:
+            out.append(chr(48 + d))
+            bn_mul_small(r, 10)
+            bn_mul_small(mp, 10)
+            bn_mul_small(mm, 10)
+        else:
+            if tc1 and not tc2:
+                out.append(chr(48 + d))
+            elif tc2 and not tc1:
+                out.append(chr(48 + d + 1))
+            else:
+                r2: list[int] = bn_copy(r)
+                bn_mul_small(r2, 2)
+                c3: int = bn_cmp(r2, s)
+                if c3 < 0 or (c3 == 0 and (d % 2) == 0):
+                    out.append(chr(48 + d))
+                else:
+                    out.append(chr(48 + d + 1))
+            going = False
+    kout[0] = k
+    return "".join(out)
+
+
+def _go_float_text(neg: bool, digits: str, x: int) -> str:
+    """Render shortest `digits` (first digit non-zero) with decimal exponent x (value = d.ddd * 10^x) the
+    way Go's encoding/json writes floats: plain notation for 1e-6 <= |v| < 1e21, else d.ddde+XX / d.ddde-X."""
+    sign: str = ""
+    if neg:
+        sign = "-"
+    n: int = len(digits)
+    if x < -6 or x >= 21:
+        mant: str = digits[0:1]
+        if n > 1:
+            mant = mant + "." + digits[1:n]
+        ex: str = ""
+        if x < 0:
+            ex = "e-" + str(-x)
+        else:
+            if x < 10:
+                ex = "e+0" + str(x)
+            else:
+                ex = "e+" + str(x)
+        return sign + mant + ex
+    if x < 0:
+        zeros: list[str] = []
+        for _ in range(-x - 1):
+            zeros.append("0")
+        return sign + "0." + "".join(zeros) + digits
+    if n <= x + 1:
+        pad: list[str] = []
+        for _ in range(x + 1 - n):
+            pad.append("0")
+        return sign + digits + "".join(pad)
+    return sign + digits[0:x + 1] + "." + digits[x + 1:n]
+
+
+def double_json(hi: int, lo: int) -> str:
+    """JSON text of the binary64 value with big-endian halves hi and lo ("NaN", "+Inf", "-Inf" for those)."""
+    neg: bool = (hi >> 31) == 1
+    ex: int = (hi >> 20) & 2047
+    frac: int = ((hi & 1048575) << 32) | lo
+    if ex == 2047:
+        if frac != 0:
+            return "NaN"
+        if neg:
+            return "-Inf"
+        return "+Inf"
+    m: int = frac
+    e: int = -1074
+    if ex != 0:
+        m = frac | 4503599627370496
+        e = ex - 1075
+    if m == 0:
+        if neg:
+            return "-0"
+        return "0"
+    kout: list[int] = [0]
+    digits: str = shortest_digits(m, e, 53, -1074, kout)
+    return _go_float_text(neg, digits, kout[0] - 1)
+
+
+def float32_json(w: int) -> str:
+    """JSON text of the binary32 value with bits w (shortest digits that read back as the same binary32)."""
+    neg: bool = (w >> 31) == 1
+    ex: int = (w >> 23) & 255
+    frac: int = w & 8388607
+    if ex == 255:
+        if frac != 0:
+            return "NaN"
+        if neg:
+            return "-Inf"
+        return "+Inf"
+    m: int = frac
+    e: int = -149
+    if ex != 0:
+        m = frac | 8388608
+        e = ex - 150
+    if m == 0:
+        if neg:
+            return "-0"
+        return "0"
+    kout: list[int] = [0]
+    digits: str = shortest_digits(m, e, 24, -149, kout)
+    return _go_float_text(neg, digits, kout[0] - 1)

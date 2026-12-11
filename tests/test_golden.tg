@@ -1,0 +1,113 @@
+# Golden test: every row of a TSV made by Go's maxminddb-golang v2 (tests/golden/main.go) is checked against
+# tigr-mmdb. Arguments: data=<dir> [real=<.mmdb> realtsv=<.tsv>]. Run through run_tests.ps1.
+import sys
+import fs
+from testkit import check, check_eq, check_str, finish, KIT
+from mmdb_reader import open_file, open_bytes, MmReader, MmResult, parse_ip
+
+
+def first_diff(a: str, b: str) -> int:
+    n: int = len(a)
+    if len(b) < n:
+        n = len(b)
+    for i in range(n):
+        if a[i] != b[i]:
+            return i
+    return n
+
+
+def around(s: str, at: int) -> str:
+    lo: int = at - 40
+    if lo < 0:
+        lo = 0
+    return s[lo:at + 60]
+
+
+def network_flag(v6: bool) -> str:
+    if v6:
+        return "1"
+    return "0"
+
+
+def run_pair(label: str, db: str, tsv: str, in_memory: bool, limit: int) -> None:
+    r: MmReader = MmReader()
+    if in_memory:
+        raw: list[int] = fs.read_bytes(db)
+        r = open_bytes(raw)
+    else:
+        r = open_file(db)
+    check(r.ok, label + " opens: " + r.error)
+    if not r.ok:
+        return
+    text: str = fs.read_text(tsv)
+    lines: list[str] = text.split("\n")
+    shown: int = 0
+    rows: int = 0
+    bad: int = 0
+    for raw_line in lines:
+        line: str = raw_line
+        if line.endswith("\r"):
+            line = line[0:len(line) - 1]
+        if line == "" or (limit > 0 and rows >= limit):
+            continue
+        cols: list[str] = line.split("\t")
+        rows += 1
+        ip: str = cols[0]
+        res: MmResult = r.lookup(ip)
+        want_err: bool = cols[1] == "ERR"
+        ok: bool = True
+        why: str = ""
+        if want_err:
+            if res.error == "":
+                ok = False
+                why = "expected an error"
+        else:
+            if res.error != "":
+                ok = False
+                why = "unexpected error " + res.error
+            else:
+                want_found: bool = cols[2] == "1"
+                if res.found != want_found:
+                    ok = False
+                    why = "found"
+                elif str(res.prefix_len) != cols[3]:
+                    ok = False
+                    why = "prefix " + str(res.prefix_len) + " want " + cols[3]
+                elif network_flag(res.network_v6) != cols[4]:
+                    ok = False
+                    why = "network_v6"
+                elif want_found:
+                    if str(res.offset) != cols[5]:
+                        ok = False
+                        why = "offset " + str(res.offset) + " want " + cols[5]
+                    else:
+                        got: str = r.record_json(res.offset)
+                        if got != cols[6]:
+                            ok = False
+                            why = "json differs at " + str(first_diff(got, cols[6])) + ": got ..." + around(got, first_diff(got, cols[6])) + "... want ..." + around(cols[6], first_diff(got, cols[6])) + "..."
+        if not ok:
+            bad += 1
+            if shown < 5:
+                print("MISMATCH " + label + " " + ip + ": " + why)
+                shown += 1
+    check(bad == 0 and rows > 0, label + ": " + str(rows) + " rows, " + str(bad) + " mismatches")
+    r.close()
+
+
+# Arguments are named (data=DIR real=FILE realtsv=FILE) because sys.argv starts at the program name on
+# Windows builds and at the first argument on Linux builds of DaoMai 0.2.4.
+def arg_value(name: str) -> str:
+    for a in sys.argv:
+        if a.startswith(name + "="):
+            return a[len(name) + 1:len(a)]
+    return ""
+
+
+dirp: str = arg_value("data")
+names: list[str] = ["v4_24", "v4_28", "v4_32", "v6_24", "v6_28", "v6_32", "v6only_28", "v6noalias_24", "bigstr_24", "floats_28"]
+for name in names:
+    run_pair(name + " (file)", dirp + "/" + name + ".mmdb", dirp + "/" + name + ".tsv", False, 0)
+    run_pair(name + " (memory)", dirp + "/" + name + ".mmdb", dirp + "/" + name + ".tsv", True, 0)
+if arg_value("real") != "":
+    run_pair("real (file)", arg_value("real"), arg_value("realtsv"), False, 0)
+finish("test_golden")

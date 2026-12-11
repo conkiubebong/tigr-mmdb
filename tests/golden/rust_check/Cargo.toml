@@ -1,0 +1,8 @@
+[package]
+name = "mmdb_rust_check"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+maxminddb = "=0.33.0"
+serde = "1"

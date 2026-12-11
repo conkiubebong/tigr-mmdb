@@ -1,0 +1,1028 @@
+"""File-backed MaxMind DB (.mmdb) reader: search tree, data section, value tree, JSON.
+
+Open a database with `open_file(path)` (ranged reads through a small page cache, the file is
+never loaded whole) or `open_bytes(list)` (in memory). Check `reader.ok` / `reader.error`.
+
+    from mmdb_reader import open_file
+    r = open_file("GeoLite2-Country.mmdb")
+    if r.ok:
+        res = r.lookup("8.8.8.8")
+        if res.found:
+            print(r.record_json(res.offset))
+
+Behaviour follows oschwald/maxminddb-golang v2 (ISC) and the Rust maxminddb crate (ISC):
+record sizes 24, 28 and 32, IPv4 and IPv6 trees, the IPv4 start node reached by 96 zero bits,
+prefix lengths in the address family of the query, every data type, pointers (chains and loops
+are bounded). Corrupt input never crashes: the reader sets `error` and returns empty results.
+"""
+
+from mmdb_sys import sys_open_read, sys_size, sys_read_at, sys_close
+from ._float import double_json, float32_json
+
+# Value kinds. The numbers are the MaxMind DB type numbers.
+MM_NULL: int = 0
+MM_UTF8: int = 2
+MM_DOUBLE: int = 3
+MM_BYTES: int = 4
+MM_UINT16: int = 5
+MM_UINT32: int = 6
+MM_MAP: int = 7
+MM_INT32: int = 8
+MM_UINT64: int = 9
+MM_UINT128: int = 10
+MM_ARRAY: int = 11
+MM_BOOL: int = 14
+MM_FLOAT: int = 15
+
+MM_PAGE_BITS: int = 10
+MM_PAGE: int = 1024
+MM_SLOTS: int = 1024
+MM_MAX_DEPTH: int = 512
+MM_BUDGET: int = 500000
+MM_SEPARATOR: int = 16
+MM_MARKER_LEN: int = 14
+
+
+class MmVal:
+    """A decoded data-section value.
+
+    kind     one of the MM_* numbers
+    i        integer value of uint16, uint32, int32 and for uint64/uint128 that fit 63 bits
+    big      True when a uint64/uint128 does not fit `i` (read `text`)
+    text     string value, or the decimal / JSON text of numbers (uint64, uint128, double, float)
+    lo       for double and float: the low 32 bits of the IEEE bits (`i` holds the high 32 bits; a float keeps all 32 bits in `i`)
+    b        boolean
+    blob     bytes value
+    items    array elements, or map values (same order as `keys`)
+    keys     map keys in database order
+    """
+
+    kind: int
+    i: int
+    big: bool
+    text: str
+    lo: int
+    b: bool
+    blob: list[int]
+    items: list[MmVal]
+    keys: list[str]
+
+    def __init__(self, kind: int) -> None:
+        self.kind = kind
+        self.i = 0
+        self.big = False
+        self.text = ""
+        self.lo = 0
+        self.b = False
+        self.blob = []
+        self.items = []
+        self.keys = []
+
+    def find(self, key: str) -> int:
+        """Index of the last entry of a map with this key, -1 when absent."""
+        n: int = len(self.keys)
+        k: int = n - 1
+        while k >= 0:
+            if self.keys[k] == key:
+                return k
+            k -= 1
+        return -1
+
+
+class MmMeta:
+    """The metadata map of a database."""
+
+    node_count: int
+    record_size: int
+    ip_version: int
+    database_type: str
+    languages: list[str]
+    major: int
+    minor: int
+    build_epoch: int
+    description_keys: list[str]
+    description_values: list[str]
+
+    def __init__(self) -> None:
+        self.node_count = 0
+        self.record_size = 0
+        self.ip_version = 0
+        self.database_type = ""
+        self.languages = []
+        self.major = 0
+        self.minor = 0
+        self.build_epoch = 0
+        self.description_keys = []
+        self.description_values = []
+
+
+class MmResult:
+    """Outcome of a lookup.
+
+    error       "" or the reason the lookup could not be done (bad address, corrupt tree)
+    found       a data record is attached to the address
+    offset      offset of the record inside the data section (-1 when not found); same as Go's Offset()
+    prefix_len  size of the network the record covers, in the address family of the query
+                (for an IPv4 query against an IPv6 tree without an IPv4 subtree it counts IPv6 bits and
+                `network_v6` is True, as Go's Result.Prefix() returns ::/n)
+    """
+
+    error: str
+    found: bool
+    offset: int
+    prefix_len: int
+    network_v6: bool
+
+    def __init__(self) -> None:
+        self.error = ""
+        self.found = False
+        self.offset = -1
+        self.prefix_len = 0
+        self.network_v6 = False
+
+
+class MmReader:
+    """An open database. Create it with open_file or open_bytes."""
+
+    ok: bool
+    error: str
+    mode: int
+    data: list[int]
+    handle: int
+    size: int
+    cache: list[int]
+    tags: list[int]
+    node_count: int
+    rec: int
+    ip_version: int
+    tree_size: int
+    data_start: int
+    data_end: int
+    meta_start: int
+    ipv4_start: int
+    ipv4_depth: int
+    meta: MmMeta
+    base: int
+    lim: int
+    cur: int
+    budget: int
+    bad: bool
+    reads: int
+    slot_mask: int
+
+    def __init__(self) -> None:
+        self.slot_mask = MM_SLOTS - 1
+        self.ok = False
+        self.error = ""
+        self.mode = 0
+        self.data = []
+        self.handle = -1
+        self.size = 0
+        self.cache = []
+        self.tags = []
+        self.node_count = 0
+        self.rec = 0
+        self.ip_version = 0
+        self.tree_size = 0
+        self.data_start = 0
+        self.data_end = 0
+        self.meta_start = 0
+        self.ipv4_start = 0
+        self.ipv4_depth = 96
+        self.meta = MmMeta()
+        self.base = 0
+        self.lim = 0
+        self.cur = 0
+        self.budget = 0
+        self.bad = False
+        self.reads = 0
+
+    # ------------------------------------------------------------ bytes ---
+
+    def fail(self, why: str) -> None:
+        """Record the first corruption or I/O problem."""
+        if not self.bad:
+            self.bad = True
+            if self.error == "":
+                self.error = why
+
+    def load(self, page: int, slot: int) -> None:
+        """Bring page number `page` into cache slot `slot`."""
+        chunk: list[int] = sys_read_at(self.handle, page * MM_PAGE, MM_PAGE)
+        n: int = len(chunk)
+        self.reads += 1
+        base: int = slot * MM_PAGE
+        for k in range(n):
+            self.cache[base + k] = chunk[k]
+        for k2 in range(n, MM_PAGE):
+            self.cache[base + k2] = 0
+        self.tags[slot] = page
+        if n == 0:
+            self.fail("read error")
+
+    def u8(self, pos: int) -> int:
+        """The byte at absolute position `pos`; 0 and an error when outside the readable range."""
+        if pos < 0 or pos >= self.lim:
+            self.fail("read outside the database")
+            return 0
+        if self.mode == 0:
+            return self.data[pos]
+        page: int = pos >> MM_PAGE_BITS
+        slot: int = page & self.slot_mask
+        if self.tags[slot] != page:
+            self.load(page, slot)
+        return self.cache[(slot << MM_PAGE_BITS) | (pos & (MM_PAGE - 1))]
+
+    def close(self) -> None:
+        """Release the file (a reader over memory has nothing to release)."""
+        if self.mode == 1 and self.handle != -1:
+            sys_close(self.handle)
+            self.handle = -1
+        self.ok = False
+
+    # ------------------------------------------------------------- tree ---
+
+    def node(self, n: int, bit: int) -> int:
+        """The record (left for bit 0, right for bit 1) of tree node `n`."""
+        rs: int = self.rec
+        if rs == 24:
+            p: int = n * 6 + bit * 3
+            return (self.u8(p) << 16) | (self.u8(p + 1) << 8) | self.u8(p + 2)
+        if rs == 28:
+            q: int = n * 7
+            mid: int = self.u8(q + 3)
+            if bit == 0:
+                return ((mid & 240) << 20) | (self.u8(q) << 16) | (self.u8(q + 1) << 8) | self.u8(q + 2)
+            return ((mid & 15) << 24) | (self.u8(q + 4) << 16) | (self.u8(q + 5) << 8) | self.u8(q + 6)
+        r: int = n * 8 + bit * 4
+        return (self.u8(r) << 24) | (self.u8(r + 1) << 16) | (self.u8(r + 2) << 8) | self.u8(r + 3)
+
+    def lookup_addr(self, addr: list[int]) -> MmResult:
+        """Look up a 4-byte (IPv4) or 16-byte (IPv6) address given as big-endian bytes."""
+        res: MmResult = MmResult()
+        n: int = len(addr)
+        if not self.ok:
+            res.error = "the database is not open"
+            return res
+        if n != 4 and n != 16:
+            res.error = "invalid IP address"
+            return res
+        if n == 16 and self.ip_version == 4:
+            res.error = "an IPv6 address cannot be looked up in an IPv4-only database"
+            return res
+        self.bad = False
+        self.error = ""
+        node: int = 0
+        depth: int = 0
+        bits: int = 128
+        if n == 4:
+            bits = 32
+            if self.ip_version == 6:
+                node = self.ipv4_start
+                depth = self.ipv4_depth
+        j: int = 0
+        nc: int = self.node_count
+        while j < bits and node < nc:
+            bit: int = (addr[j >> 3] >> (7 - (j & 7))) & 1
+            node = self.node(node, bit)
+            j += 1
+        if self.bad:
+            res.error = self.error
+            return res
+        if n == 4 and self.ip_version == 6 and self.ipv4_start >= nc:
+            res.prefix_len = depth + j
+            res.network_v6 = True
+        else:
+            res.prefix_len = j
+        if node == nc:
+            return res
+        if node < nc:
+            res.error = "invalid node in search tree"
+            return res
+        off: int = node - nc - MM_SEPARATOR
+        if off >= self.data_end - self.data_start:
+            res.error = "the search tree points outside the data section"
+            return res
+        res.found = True
+        res.offset = off
+        return res
+
+    def lookup(self, ip: str) -> MmResult:
+        """Look up the text form of an IPv4 or IPv6 address ("8.8.8.8", "2001:db8::1", "::ffff:1.2.3.4")."""
+        addr: list[int] = parse_ip(ip)
+        if len(addr) == 0:
+            res: MmResult = MmResult()
+            res.error = "invalid IP address: " + ip
+            return res
+        return self.lookup_addr(addr)
+
+    # ----------------------------------------------------------- decode ---
+
+    def read_size(self, ctrl: int) -> int:
+        """The size field of a control byte, reading its extension bytes."""
+        sz: int = ctrl & 31
+        if sz < 29:
+            return sz
+        if sz == 29:
+            b: int = self.u8(self.cur)
+            self.cur += 1
+            return 29 + b
+        if sz == 30:
+            b0: int = self.u8(self.cur)
+            b1: int = self.u8(self.cur + 1)
+            self.cur += 2
+            return 285 + (b0 << 8) + b1
+        c0: int = self.u8(self.cur)
+        c1: int = self.u8(self.cur + 1)
+        c2: int = self.u8(self.cur + 2)
+        self.cur += 3
+        return 65821 + (c0 << 16) + (c1 << 8) + c2
+
+    def pointer_target(self, ctrl: int) -> int:
+        """Absolute target of the pointer whose control byte was just read; moves cur past it."""
+        psz: int = ((ctrl >> 3) & 3) + 1
+        p: int = self.cur
+        rel: int = 0
+        if psz == 1:
+            rel = ((ctrl & 7) << 8) | self.u8(p)
+        elif psz == 2:
+            rel = (((ctrl & 7) << 16) | (self.u8(p) << 8) | self.u8(p + 1)) + 2048
+        elif psz == 3:
+            rel = (((ctrl & 7) << 24) | (self.u8(p) << 16) | (self.u8(p + 1) << 8) | self.u8(p + 2)) + 526336
+        else:
+            rel = (self.u8(p) << 24) | (self.u8(p + 1) << 16) | (self.u8(p + 2) << 8) | self.u8(p + 3)
+        self.cur = p + psz
+        target: int = self.base + rel
+        if target >= self.lim:
+            self.fail("pointer outside the data section")
+        return target
+
+    def str_at(self, pos: int, n: int) -> str:
+        """UTF-8 text of n bytes at pos (invalid sequences become U+FFFD)."""
+        out: list[str] = []
+        if n < 0 or pos + n > self.lim:
+            self.fail("string outside the data section")
+            return ""
+        k: int = 0
+        while k < n:
+            b0: int = self.u8(pos + k)
+            if b0 < 128:
+                out.append(chr(b0))
+                k += 1
+                continue
+            need: int = 0
+            cp: int = 0
+            if b0 >= 194 and b0 < 224:
+                need = 1
+                cp = b0 & 31
+            elif b0 >= 224 and b0 < 240:
+                need = 2
+                cp = b0 & 15
+            elif b0 >= 240 and b0 < 245:
+                need = 3
+                cp = b0 & 7
+            if need == 0 or k + need > n - 1:
+                out.append(chr(65533))
+                k += 1
+                continue
+            good: bool = True
+            for t in range(need):
+                cb: int = self.u8(pos + k + 1 + t)
+                if (cb & 192) != 128:
+                    good = False
+                else:
+                    cp = (cp << 6) | (cb & 63)
+            if good and need == 2 and (cp < 2048 or (cp >= 55296 and cp < 57344)):
+                good = False
+            if good and need == 3 and (cp < 65536 or cp > 1114111):
+                good = False
+            if good:
+                out.append(chr(cp))
+                k += need + 1
+            else:
+                out.append(chr(65533))
+                k += 1
+        return "".join(out)
+
+    def decode_key(self, depth: int) -> str:
+        """Read a map key (a string, possibly behind a pointer) at cur."""
+        if depth > MM_MAX_DEPTH:
+            self.fail("data structure too deep")
+            return ""
+        ctrl: int = self.u8(self.cur)
+        self.cur += 1
+        t: int = ctrl >> 5
+        if t == 1:
+            target: int = self.pointer_target(ctrl)
+            if self.bad:
+                return ""
+            after: int = self.cur
+            self.cur = target
+            key: str = self.decode_key(depth + 1)
+            self.cur = after
+            return key
+        if t != 2:
+            self.fail("map key is not a string")
+            return ""
+        size: int = self.read_size(ctrl)
+        text: str = self.str_at(self.cur, size)
+        self.cur += size
+        return text
+
+    def decode_into(self, v: MmVal, depth: int) -> None:
+        """Decode the value at cur into v and move cur past it."""
+        if self.bad:
+            return
+        self.budget -= 1
+        if self.budget < 0:
+            self.fail("decode budget exceeded")
+            return
+        if depth > MM_MAX_DEPTH:
+            self.fail("data structure too deep")
+            return
+        ctrl: int = self.u8(self.cur)
+        self.cur += 1
+        t: int = ctrl >> 5
+        if t == 1:
+            target: int = self.pointer_target(ctrl)
+            if self.bad:
+                return
+            after: int = self.cur
+            self.cur = target
+            self.decode_into(v, depth + 1)
+            self.cur = after
+            return
+        if t == 0:
+            ext: int = self.u8(self.cur)
+            self.cur += 1
+            t = ext + 7
+            if t < 8:
+                self.fail("invalid extended type")
+                return
+        size: int = self.read_size(ctrl)
+        if self.bad:
+            return
+        v.kind = t
+        if t == 2:
+            v.text = self.str_at(self.cur, size)
+            self.cur += size
+        elif t == 4:
+            if size > self.lim - self.cur:
+                self.fail("bytes outside the data section")
+                return
+            for k in range(size):
+                v.blob.append(self.u8(self.cur + k))
+            self.cur += size
+        elif t == 5 or t == 6 or t == 8:
+            maxn: int = 2
+            if t != 5:
+                maxn = 4
+            if size > maxn:
+                self.fail("invalid size for an integer type")
+                return
+            x: int = 0
+            for k2 in range(size):
+                x = (x << 8) | self.u8(self.cur + k2)
+            if t == 8 and size == 4 and x >= 2147483648:
+                x -= 4294967296
+            v.i = x
+            self.cur += size
+        elif t == 9 or t == 10:
+            maxb: int = 8
+            if t == 10:
+                maxb = 16
+            if size > maxb:
+                self.fail("invalid size for an integer type")
+                return
+            digits: list[int] = []
+            for k3 in range(size):
+                digits.append(self.u8(self.cur + k3))
+            v.text = be_decimal(digits)
+            if len(v.text) < 19 or (len(v.text) == 19 and v.text <= "9223372036854775807"):
+                v.i = parse_decimal(v.text)
+            else:
+                v.big = True
+            self.cur += size
+        elif t == 3:
+            if size != 8:
+                self.fail("invalid size for a double")
+                return
+            hi: int = 0
+            lo: int = 0
+            for k4 in range(4):
+                hi = (hi << 8) | self.u8(self.cur + k4)
+                lo = (lo << 8) | self.u8(self.cur + 4 + k4)
+            self.cur += 8
+            v.i = hi
+            v.lo = lo
+            v.text = double_json(hi, lo)
+        elif t == 15:
+            if size != 4:
+                self.fail("invalid size for a float")
+                return
+            w: int = 0
+            for k5 in range(4):
+                w = (w << 8) | self.u8(self.cur + k5)
+            self.cur += 4
+            v.i = w
+            v.text = float32_json(w)
+        elif t == 14:
+            if size > 1:
+                self.fail("invalid size for a boolean")
+                return
+            v.b = size == 1
+        elif t == 7:
+            if size > self.lim - self.cur:
+                self.fail("map larger than the data section")
+                return
+            for k6 in range(size):
+                if self.bad:
+                    return
+                v.keys.append(self.decode_key(depth + 1))
+                v.items.append(MmVal(MM_NULL))
+                self.decode_into(v.items[k6], depth + 1)
+        elif t == 11:
+            if size > self.lim - self.cur:
+                self.fail("array larger than the data section")
+                return
+            for k7 in range(size):
+                if self.bad:
+                    return
+                v.items.append(MmVal(MM_NULL))
+                self.decode_into(v.items[k7], depth + 1)
+        else:
+            self.fail("unsupported data type " + str(t))
+
+    def record(self, offset: int) -> MmVal:
+        """Decode the record at `offset` of the data section (a MmResult.offset)."""
+        v: MmVal = MmVal(MM_NULL)
+        if not self.ok:
+            return v
+        self.bad = False
+        self.error = ""
+        self.base = self.data_start
+        self.lim = self.data_end
+        self.cur = self.data_start + offset
+        self.budget = MM_BUDGET
+        if offset < 0 or self.cur >= self.data_end:
+            self.fail("offset outside the data section")
+        else:
+            self.decode_into(v, 0)
+        self.lim = self.size
+        if self.bad:
+            v.kind = MM_NULL
+        return v
+
+    def record_json(self, offset: int) -> str:
+        """The record at `offset` as compact JSON text (see value_json)."""
+        v: MmVal = self.record(offset)
+        if self.bad:
+            return "null"
+        return value_json(v)
+
+    def lookup_json(self, ip: str) -> str:
+        """JSON of the record of an address, "null" when absent or on error."""
+        res: MmResult = self.lookup(ip)
+        if res.error != "" or not res.found:
+            return "null"
+        return self.record_json(res.offset)
+
+    def lookup_value(self, ip: str) -> MmVal:
+        """The decoded record of an address (kind MM_NULL when absent or on error)."""
+        res: MmResult = self.lookup(ip)
+        if res.error != "" or not res.found:
+            return MmVal(MM_NULL)
+        return self.record(res.offset)
+
+
+# ---------------------------------------------------------------- opening ---
+
+def _meta_text(m: MmVal, key: str) -> str:
+    k: int = m.find(key)
+    if k < 0 or m.items[k].kind != MM_UTF8:
+        return ""
+    return m.items[k].text
+
+
+def _meta_int(m: MmVal, key: str) -> int:
+    k: int = m.find(key)
+    if k < 0:
+        return -1
+    kind: int = m.items[k].kind
+    if kind == MM_UINT16 or kind == MM_UINT32 or kind == MM_INT32:
+        return m.items[k].i
+    if (kind == MM_UINT64 or kind == MM_UINT128) and not m.items[k].big:
+        return m.items[k].i
+    return -1
+
+
+def _finish_open(r: MmReader, tail_start: int, tail: list[int]) -> None:
+    """Locate and decode the metadata inside `tail` (the last bytes, starting at file offset tail_start)."""
+    marker: list[int] = [171, 205, 239, 77, 97, 120, 77, 105, 110, 100, 46, 99, 111, 109]
+    at: int = len(tail) - MM_MARKER_LEN
+    found: int = -1
+    while at >= 0 and found < 0:
+        k: int = 0
+        while k < MM_MARKER_LEN and tail[at + k] == marker[k]:
+            k += 1
+        if k == MM_MARKER_LEN:
+            found = at
+        at -= 1
+    if found < 0:
+        r.error = "not a MaxMind DB file (metadata marker not found)"
+        return
+    r.data_end = tail_start + found
+    r.meta_start = tail_start + found + MM_MARKER_LEN
+    r.base = r.meta_start
+    r.lim = r.size
+    r.cur = r.meta_start
+    r.budget = MM_BUDGET
+    r.bad = False
+    m: MmVal = MmVal(MM_NULL)
+    r.decode_into(m, 0)
+    if r.bad or m.kind != MM_MAP:
+        r.error = "invalid metadata: " + r.error
+        return
+    nc: int = _meta_int(m, "node_count")
+    rs: int = _meta_int(m, "record_size")
+    ipv: int = _meta_int(m, "ip_version")
+    if nc <= 0 or nc > 4294967295:
+        r.error = "invalid metadata: node_count"
+        return
+    if rs != 24 and rs != 28 and rs != 32:
+        r.error = "unsupported record size " + str(rs)
+        return
+    if ipv != 4 and ipv != 6:
+        r.error = "invalid metadata: ip_version"
+        return
+    r.node_count = nc
+    r.rec = rs
+    r.ip_version = ipv
+    r.tree_size = nc * (rs // 4)
+    r.data_start = r.tree_size + MM_SEPARATOR
+    if r.data_start > r.data_end:
+        r.error = "the search tree does not fit the file"
+        return
+    r.meta.node_count = nc
+    r.meta.record_size = rs
+    r.meta.ip_version = ipv
+    r.meta.database_type = _meta_text(m, "database_type")
+    r.meta.major = _meta_int(m, "binary_format_major_version")
+    r.meta.minor = _meta_int(m, "binary_format_minor_version")
+    r.meta.build_epoch = _meta_int(m, "build_epoch")
+    lk: int = m.find("languages")
+    if lk >= 0 and m.items[lk].kind == MM_ARRAY:
+        for x in range(len(m.items[lk].items)):
+            r.meta.languages.append(m.items[lk].items[x].text)
+    dk: int = m.find("description")
+    if dk >= 0 and m.items[dk].kind == MM_MAP:
+        for y in range(len(m.items[dk].items)):
+            r.meta.description_keys.append(m.items[dk].keys[y])
+            r.meta.description_values.append(m.items[dk].items[y].text)
+    if r.meta.major != 2:
+        r.error = "unsupported binary format major version " + str(r.meta.major)
+        return
+    # The tree and the data section are read with the limit of the data section end.
+    r.lim = r.data_end
+    if ipv == 6:
+        node: int = 0
+        i: int = 0
+        while i < 96 and node < nc:
+            node = r.node(node, 0)
+            i += 1
+        r.ipv4_start = node
+        r.ipv4_depth = i
+        if r.bad:
+            r.error = "the search tree is corrupt"
+            return
+    r.bad = False
+    r.ok = True
+
+
+def open_bytes(data: list[int]) -> MmReader:
+    """Open a database held in memory (the list is copied). Check `ok` and `error` of the result."""
+    r: MmReader = MmReader()
+    r.mode = 0
+    r.data = data[:]
+    r.size = len(data)
+    r.lim = r.size
+    if r.size < MM_MARKER_LEN + 1:
+        r.error = "not a MaxMind DB file (too short)"
+        return r
+    tail_start: int = r.size - 131072 - MM_MARKER_LEN
+    if tail_start < 0:
+        tail_start = 0
+    tail: list[int] = data[tail_start:r.size]
+    _finish_open(r, tail_start, tail)
+    return r
+
+
+def open_file(path: str) -> MmReader:
+    """Open a database file for ranged reads with the default cache (1024 pages of 1 KiB).
+
+    Check `ok` and `error` of the result; call close() when done."""
+    return open_file_cached(path, MM_SLOTS)
+
+
+def open_file_cached(path: str, slots: int) -> MmReader:
+    """Like open_file with a cache of `slots` pages of 1 KiB (a power of two from 1 to 65536)."""
+    r: MmReader = MmReader()
+    n_slots: int = 1
+    while n_slots < slots and n_slots < 65536:
+        n_slots = n_slots * 2
+    r.slot_mask = n_slots - 1
+    r.mode = 1
+    r.handle = sys_open_read(path)
+    if r.handle == -1:
+        r.error = "cannot open " + path
+        return r
+    r.size = sys_size(r.handle)
+    r.lim = r.size
+    if r.size < MM_MARKER_LEN + 1:
+        r.error = "not a MaxMind DB file (too short)"
+        return r
+    for k in range(n_slots * MM_PAGE):
+        r.cache.append(0)
+    for s in range(n_slots):
+        r.tags.append(-1)
+    tail_start: int = r.size - 131072 - MM_MARKER_LEN
+    if tail_start < 0:
+        tail_start = 0
+    tail: list[int] = sys_read_at(r.handle, tail_start, r.size - tail_start)
+    if len(tail) != r.size - tail_start:
+        r.error = "read error"
+        return r
+    _finish_open(r, tail_start, tail)
+    return r
+
+
+# -------------------------------------------------------------- addresses ---
+
+def _hex_value(ch: str) -> int:
+    c: int = ord(ch)
+    if c >= 48 and c <= 57:
+        return c - 48
+    if c >= 97 and c <= 102:
+        return c - 87
+    if c >= 65 and c <= 70:
+        return c - 55
+    return -1
+
+
+def _parse_v4(text: str) -> list[int]:
+    out: list[int] = []
+    parts: list[str] = text.split(".")
+    if len(parts) != 4:
+        return out
+    for p in parts:
+        n: int = len(p)
+        if n == 0 or n > 3:
+            return []
+        if n > 1 and p[0] == "0":
+            return []
+        v: int = 0
+        for ch in p:
+            d: int = ord(ch) - 48
+            if d < 0 or d > 9:
+                return []
+            v = v * 10 + d
+        if v > 255:
+            return []
+        out.append(v)
+    return out
+
+
+def _parse_groups(text: str, out: list[int]) -> bool:
+    """Append the 16-bit groups of "a:b:c" (the last may be a dotted IPv4); False when malformed."""
+    if text == "":
+        return True
+    parts: list[str] = text.split(":")
+    last: int = len(parts) - 1
+    for k in range(len(parts)):
+        p: str = parts[k]
+        if k == last and "." in p:
+            v4: list[int] = _parse_v4(p)
+            if len(v4) != 4:
+                return False
+            out.append(v4[0] * 256 + v4[1])
+            out.append(v4[2] * 256 + v4[3])
+        else:
+            n: int = len(p)
+            if n == 0 or n > 4:
+                return False
+            v: int = 0
+            for ch in p:
+                h: int = _hex_value(ch)
+                if h < 0:
+                    return False
+                v = v * 16 + h
+            out.append(v)
+    return True
+
+
+def parse_ip(text: str) -> list[int]:
+    """Bytes of an IPv4 ("1.2.3.4") or IPv6 text address (4 or 16 values); empty when malformed.
+
+    Rules follow Go's netip.ParseAddr: no leading zeros in IPv4 parts, one "::" at most, an IPv4 tail
+    after the last colon, a "%zone" suffix is ignored.
+    """
+    s: str = text
+    z: int = s.find("%")
+    if z >= 0:
+        s = s[0:z]
+    if ":" not in s:
+        return _parse_v4(s)
+    groups: list[int] = []
+    dc: int = s.find("::")
+    if dc >= 0:
+        if s.find("::", dc + 1) >= 0:
+            return []
+        left: list[int] = []
+        right: list[int] = []
+        if not _parse_groups(s[0:dc], left):
+            return []
+        if not _parse_groups(s[dc + 2:len(s)], right):
+            return []
+        if len(left) + len(right) > 7:
+            return []
+        for g in left:
+            groups.append(g)
+        for _ in range(8 - len(left) - len(right)):
+            groups.append(0)
+        for g2 in right:
+            groups.append(g2)
+    else:
+        if not _parse_groups(s, groups):
+            return []
+        if len(groups) != 8:
+            return []
+    out: list[int] = []
+    for g3 in groups:
+        out.append(g3 // 256)
+        out.append(g3 % 256)
+    return out
+
+
+# ---------------------------------------------------------------- numbers ---
+
+def parse_decimal(s: str) -> int:
+    """Value of a string of decimal digits that fits an int."""
+    v: int = 0
+    for ch in s:
+        v = v * 10 + (ord(ch) - 48)
+    return v
+
+
+def be_decimal(be: list[int]) -> str:
+    """Decimal text of an unsigned big-endian integer of any length."""
+    work: list[int] = be[:]
+    n: int = len(work)
+    out: list[str] = []
+    start: int = 0
+    while start < n and work[start] == 0:
+        start += 1
+    if start == n:
+        return "0"
+    while start < n:
+        rem: int = 0
+        for k in range(start, n):
+            cur: int = rem * 256 + work[k]
+            work[k] = cur // 10
+            rem = cur % 10
+        out.append(chr(48 + rem))
+        while start < n and work[start] == 0:
+            start += 1
+    out.reverse()
+    return "".join(out)
+
+
+# ------------------------------------------------------------------- JSON ---
+
+def _json_string(s: str, out: list[str]) -> None:
+    out.append("\"")
+    for ch in s:
+        c: int = ord(ch)
+        if ch == "\"":
+            out.append("\\\"")
+        elif ch == "\\":
+            out.append("\\\\")
+        elif c == 10:
+            out.append("\\n")
+        elif c == 13:
+            out.append("\\r")
+        elif c == 9:
+            out.append("\\t")
+        elif c == 8:
+            out.append("\\b")
+        elif c == 12:
+            out.append("\\f")
+        elif c < 32:
+            out.append("\\u00" + "0123456789abcdef"[c // 16] + "0123456789abcdef"[c % 16])
+        elif c == 8232:
+            out.append("\\u2028")
+        elif c == 8233:
+            out.append("\\u2029")
+        else:
+            out.append(ch)
+    out.append("\"")
+
+
+def _base64(data: list[int]) -> str:
+    alpha: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    out: list[str] = []
+    n: int = len(data)
+    k: int = 0
+    while k + 2 < n:
+        v: int = (data[k] << 16) | (data[k + 1] << 8) | data[k + 2]
+        out.append(alpha[(v >> 18) & 63] + alpha[(v >> 12) & 63] + alpha[(v >> 6) & 63] + alpha[v & 63])
+        k += 3
+    if n - k == 1:
+        v1: int = data[k] << 16
+        out.append(alpha[(v1 >> 18) & 63] + alpha[(v1 >> 12) & 63] + "==")
+    elif n - k == 2:
+        v2: int = (data[k] << 16) | (data[k + 1] << 8)
+        out.append(alpha[(v2 >> 18) & 63] + alpha[(v2 >> 12) & 63] + alpha[(v2 >> 6) & 63] + "=")
+    return "".join(out)
+
+
+def _sort_keys(keys: list[str], idx: list[int], tmp: list[int], lo: int, hi: int) -> None:
+    """Stable merge sort of idx[lo:hi] by keys[idx[..]] (code point order, the order of UTF-8 bytes)."""
+    if hi - lo < 2:
+        return
+    mid: int = (lo + hi) // 2
+    _sort_keys(keys, idx, tmp, lo, mid)
+    _sort_keys(keys, idx, tmp, mid, hi)
+    a: int = lo
+    b: int = mid
+    o: int = lo
+    while a < mid or b < hi:
+        take_left: bool = False
+        if a < mid:
+            if b >= hi:
+                take_left = True
+            elif not (keys[idx[b]] < keys[idx[a]]):
+                take_left = True
+        if take_left:
+            tmp[o] = idx[a]
+            a += 1
+        else:
+            tmp[o] = idx[b]
+            b += 1
+        o += 1
+    for k in range(lo, hi):
+        idx[k] = tmp[k]
+
+
+def _write_json(v: MmVal, out: list[str]) -> None:
+    kind: int = v.kind
+    if kind == MM_UTF8:
+        _json_string(v.text, out)
+    elif kind == MM_UINT16 or kind == MM_UINT32 or kind == MM_INT32:
+        out.append(str(v.i))
+    elif kind == MM_UINT64 or kind == MM_UINT128 or kind == MM_DOUBLE or kind == MM_FLOAT:
+        out.append(v.text)
+    elif kind == MM_BOOL:
+        if v.b:
+            out.append("true")
+        else:
+            out.append("false")
+    elif kind == MM_BYTES:
+        out.append("\"" + _base64(v.blob) + "\"")
+    elif kind == MM_ARRAY:
+        out.append("[")
+        for k in range(len(v.items)):
+            if k > 0:
+                out.append(",")
+            _write_json(v.items[k], out)
+        out.append("]")
+    elif kind == MM_MAP:
+        n: int = len(v.keys)
+        idx: list[int] = []
+        tmp: list[int] = []
+        for k2 in range(n):
+            idx.append(k2)
+            tmp.append(0)
+        _sort_keys(v.keys, idx, tmp, 0, n)
+        out.append("{")
+        first: bool = True
+        for j in range(n):
+            if j + 1 < n and v.keys[idx[j + 1]] == v.keys[idx[j]]:
+                continue
+            if not first:
+                out.append(",")
+            first = False
+            _json_string(v.keys[idx[j]], out)
+            out.append(":")
+            _write_json(v.items[idx[j]], out)
+        out.append("}")
+    else:
+        out.append("null")
+
+
+def value_json(v: MmVal) -> str:
+    """Compact JSON text of a value, identical to Go's json.Marshal of the decoded value: map keys sorted,
+    a repeated key keeps its last value, uint128 and uint64 as plain numbers, bytes as base64, floats in
+    Go's shortest form."""
+    out: list[str] = []
+    _write_json(v, out)
+    return "".join(out)

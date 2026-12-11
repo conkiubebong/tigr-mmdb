@@ -1,0 +1,171 @@
+# Robustness: hand made databases (including pointer loops and nonsense sizes), truncations and random
+# byte flips of a real generated database must never crash the reader. Arguments: data=<dir with *.mmdb>.
+import sys
+import fs
+from testkit import check, check_eq, check_str, finish
+from mmdb_reader import open_bytes, MmReader, MmResult, MmVal, value_json, parse_ip, be_decimal, double_json, float32_json
+
+
+def arg_value(name: str) -> str:
+    for a in sys.argv:
+        if a.startswith(name + "="):
+            return a[len(name) + 1:len(a)]
+    return ""
+
+
+def enc_str(s: str, out: list[int]) -> None:
+    out.append(64 + len(s))
+    for ch in s:
+        out.append(ord(ch))
+
+
+def enc_u(kind: int, value: int, nbytes: int, out: list[int]) -> None:
+    out.append(kind * 32 + nbytes)
+    k: int = nbytes - 1
+    while k >= 0:
+        out.append((value >> (8 * k)) & 255)
+        k -= 1
+
+
+def tiny_db(node_count: int, record_size: int, data: list[int], left: int, right: int) -> list[int]:
+    """A one-node IPv4 database: tree, 16 zero bytes, `data`, metadata."""
+    out: list[int] = []
+    out.append((left >> 16) & 255)
+    out.append((left >> 8) & 255)
+    out.append(left & 255)
+    out.append((right >> 16) & 255)
+    out.append((right >> 8) & 255)
+    out.append(right & 255)
+    for _ in range(16):
+        out.append(0)
+    for b in data:
+        out.append(b)
+    for m in [171, 205, 239, 77, 97, 120, 77, 105, 110, 100, 46, 99, 111, 109]:
+        out.append(m)
+    out.append(224 + 5)
+    enc_str("node_count", out)
+    enc_u(6, node_count, 4, out)
+    enc_str("record_size", out)
+    enc_u(5, record_size, 2, out)
+    enc_str("ip_version", out)
+    enc_u(5, 4, 2, out)
+    enc_str("binary_format_major_version", out)
+    enc_u(5, 2, 2, out)
+    enc_str("database_type", out)
+    enc_str("Tiny", out)
+    return out
+
+
+def lookup_all(r: MmReader) -> int:
+    """Run lookups and decodes; returns how many records decoded."""
+    n: int = 0
+    for ip in ["0.0.0.0", "1.2.3.4", "127.0.0.1", "128.0.0.0", "255.255.255.255", "::1", "2001:db8::1"]:
+        res: MmResult = r.lookup(ip)
+        if res.found:
+            j: str = r.record_json(res.offset)
+            if j != "null":
+                n += 1
+    return n
+
+
+# 1. a valid hand-made database
+data1: list[int] = []
+enc_str("hi", data1)
+r1: MmReader = open_bytes(tiny_db(1, 24, data1, 17, 1))
+check(r1.ok, "tiny db opens: " + r1.error)
+res1: MmResult = r1.lookup("0.0.0.0")
+check(res1.found, "tiny: 0.0.0.0 found")
+check_eq(res1.prefix_len, 1, "tiny: prefix")
+check_str(r1.record_json(res1.offset), "\"hi\"", "tiny: record")
+check(not r1.lookup("128.0.0.0").found, "tiny: empty side")
+check(r1.lookup("::1").error != "", "tiny: IPv6 in an IPv4 database is an error")
+check(r1.lookup("1.2.3").error != "", "tiny: malformed address is an error")
+
+# 2. a pointer that points at itself
+loop: list[int] = [32, 0]
+r2: MmReader = open_bytes(tiny_db(1, 24, loop, 17, 1))
+check(r2.ok, "loop db opens")
+res2: MmResult = r2.lookup("0.0.0.0")
+check(res2.found, "loop: found")
+check_str(r2.record_json(res2.offset), "null", "loop: pointer loop gives no record")
+check(r2.error != "", "loop: error set")
+
+# 3. a map claiming a million entries
+big: list[int] = [224 + 29, 255, 255, 255]
+r3: MmReader = open_bytes(tiny_db(1, 24, big, 17, 1))
+res3: MmResult = r3.lookup("0.0.0.0")
+check_str(r3.record_json(res3.offset), "null", "huge map: refused")
+
+# 4. arrays nested deeper than the limit
+deep2: list[int] = []
+for _ in range(600):
+    deep2.append(1)
+    deep2.append(11 - 7)
+r4: MmReader = open_bytes(tiny_db(1, 24, deep2, 17, 1))
+res4: MmResult = r4.lookup("0.0.0.0")
+j4: str = r4.record_json(res4.offset)
+check(j4 == "null" or len(j4) > 0, "deep: terminates")
+
+# 5. nonsense metadata
+check(not open_bytes(tiny_db(0, 24, data1, 17, 1)).ok, "node_count 0 refused")
+check(not open_bytes(tiny_db(1, 25, data1, 17, 1)).ok, "record size 25 refused")
+check(not open_bytes(tiny_db(1000000, 24, data1, 17, 1)).ok, "tree larger than the file refused")
+check(not open_bytes([1, 2, 3]).ok, "tiny file refused")
+check(not open_bytes([]).ok, "empty file refused")
+
+# 6. a pointer outside the data section from the tree
+r6: MmReader = open_bytes(tiny_db(1, 24, data1, 100000, 1))
+res6: MmResult = r6.lookup("0.0.0.0")
+check(res6.error != "", "tree pointer outside the data section")
+
+# 7. truncations and byte flips of a generated database
+dirp: str = arg_value("data")
+raw: list[int] = fs.read_bytes(dirp + "/v6_28.mmdb")
+check(len(raw) > 1000, "generated database readable")
+seed: int = 99
+ok_runs: int = 0
+decoded: int = 0
+for t in range(120):
+    cut: int = (len(raw) * t) // 120
+    r: MmReader = open_bytes(raw[0:cut])
+    if r.ok:
+        decoded += lookup_all(r)
+    ok_runs += 1
+for f in range(400):
+    mutated: list[int] = raw[:]
+    flips: int = 1 + (f % 4)
+    for _ in range(flips):
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        pos: int = (seed >> 4) % len(mutated)
+        if f % 3 == 0:
+            pos = len(mutated) - 1 - ((seed >> 4) % 300)
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        mutated[pos] = (seed >> 8) % 256
+    r2b: MmReader = open_bytes(mutated)
+    if r2b.ok:
+        decoded += lookup_all(r2b)
+    ok_runs += 1
+check_eq(ok_runs, 520, "all mutated databases handled without crashing")
+print("decoded records from damaged databases: " + str(decoded))
+
+# 8. numbers
+check_str(be_decimal([1, 0, 0, 0, 0, 0, 0, 0, 0]), "18446744073709551616", "be_decimal 2^64")
+check_str(be_decimal([0, 0]), "0", "be_decimal zero")
+check_str(double_json(0x40091eb8, 0x51eb851f), "3.14", "double 3.14")
+check_str(double_json(0, 1), "5e-324", "smallest subnormal double")
+check_str(double_json(0x7fefffff, 0xffffffff), "1.7976931348623157e+308", "largest double")
+check_str(double_json(0x4415af1d, 0x78b58c40), "100000000000000000000", "1e20 is plain")
+check_str(double_json(0x444b1ae4, 0xd6e2ef50), "1e+21", "1e21 uses exponent form")
+check_str(double_json(0x80000000, 0), "-0", "negative zero")
+check_str(double_json(0x7ff00000, 0), "+Inf", "infinity")
+check_str(float32_json(0x3dcccccd), "0.1", "float 0.1")
+check_str(float32_json(0x7f7fffff), "3.4028235e+38", "largest float")
+check_str(float32_json(1), "1e-45", "smallest subnormal float")
+check_eq(len(parse_ip("::")), 16, "parse ::")
+check_eq(len(parse_ip("1::")), 16, "parse 1::")
+check_eq(len(parse_ip("01.2.3.4")), 0, "leading zero refused")
+check_eq(len(parse_ip("1:2:3:4:5:6:7:8:9")), 0, "nine groups refused")
+check_eq(len(parse_ip("1::2::3")), 0, "two :: refused")
+check_eq(len(parse_ip("fe80::1%eth0")), 16, "zone ignored")
+check_eq(len(parse_ip("::ffff:1.2.3.4")), 16, "mapped form")
+finish("test_robust")

@@ -1,0 +1,47 @@
+# Lookup throughput. Arguments: db=<.mmdb> [n=<lookups>] [slots=<cache pages>]. Prints lookups per second (tree walk only) and
+# lookups with full record decode, over pseudo random IPv4 and IPv6 addresses.
+import sys
+from mmdb_sys import sys_ticks_ms
+from mmdb_reader import open_file, open_file_cached, MmReader, MmResult, MmVal
+
+def arg_value(name: str) -> str:
+    for a in sys.argv:
+        if a.startswith(name + "="):
+            return a[len(name) + 1:len(a)]
+    return ""
+
+
+n: int = 20000
+if arg_value("n") != "":
+    n = int(arg_value("n"))
+slots: int = 1024
+if arg_value("slots") != "":
+    slots = int(arg_value("slots"))
+r: MmReader = open_file_cached(arg_value("db"), slots)
+if not r.ok:
+    print("open failed: " + r.error)
+    sys.exit(1)
+seed: int = 12345
+addrs: list[list[int]] = []
+for i in range(n):
+    a: list[int] = []
+    for k in range(4):
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        a.append((seed >> 8) % 256)
+    addrs.append(a)
+t0: int = sys_ticks_ms()
+hits: int = 0
+for j in range(n):
+    res: MmResult = r.lookup_addr(addrs[j])
+    if res.found:
+        hits += 1
+t1: int = sys_ticks_ms()
+print("tree walk: " + str(n) + " lookups in " + str(t1 - t0) + " ms, hits " + str(hits) + ", page reads " + str(r.reads))
+sink: int = 0
+for j2 in range(n):
+    res2: MmResult = r.lookup_addr(addrs[j2])
+    if res2.found:
+        v: MmVal = r.record(res2.offset)
+        sink += len(v.keys)
+t2: int = sys_ticks_ms()
+print("lookup + decode: " + str(n) + " in " + str(t2 - t1) + " ms, page reads " + str(r.reads) + " sink " + str(sink))

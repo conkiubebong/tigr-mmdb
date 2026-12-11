@@ -2,24 +2,32 @@
 
 Generated from the current .tg source tree for **tigr-mmdb**.
 
-- Distribution/import identifiers: `mmdb`
+- Distribution/import identifiers: `mmdb`, `mmdb_reader`, `mmdb_sys`
 
 ## Capabilities
 
-Install with `daomai install tigr-mmdb`. Imports: `mmdb`. Dependencies: `tigr-bytesutil`. Verified targets: Windows x64 and Linux x64. See the [install commands and example](README.md#install-and-import).
+Install with `daomai install tigr-mmdb`. Imports: `mmdb_reader` (0.2 reader), `mmdb_sys` (file layer, Windows), `mmdb` (0.1 legacy API). Dependencies: `tigr-bytesutil` (legacy `mmdb` only). Verified targets: Windows x64 and Linux x64 (native builds). See the [install commands and example](README.md#install-and-example).
 
 | Task | Public API | Source owner |
 | --- | --- | --- |
-| Register and read database byte ranges | `table_add`, `read_hex` | `mmdb.tg` |
-| Look up IPv4 or IPv6 records and decode metadata as JSON | `mmdb_lookup_json_ipv4`, `mmdb_lookup_json_v6hex`, `mmdb_metadata_json` | `mmdb.tg` |
-
-Uses trusted caller-supplied byte ranges, 24-bit nodes and one database per process. IPv4 lookups expect an IPv6 tree with the IPv4 subtree after 96 zero bits.
-
+| Open a database file (ranged reads, page cache) or a byte list | `open_file`, `open_file_cached`, `open_bytes`, `MmReader` | `mmdb_reader/_reader.tg` |
+| Look up an address, get offset and prefix length | `MmReader.lookup`, `MmReader.lookup_addr`, `MmResult`, `parse_ip` | `mmdb_reader/_reader.tg` |
+| Decode a record to a value tree or JSON | `MmReader.record`, `MmReader.record_json`, `MmReader.lookup_json`, `MmVal`, `value_json` | `mmdb_reader/_reader.tg` |
+| Metadata | `MmReader.meta` (`MmMeta`) | `mmdb_reader/_reader.tg` |
+| Shortest float text without floating point | `double_json`, `float32_json` | `mmdb_reader/_float.tg` |
+| Platform file layer: `sys_open_read`, `sys_size`, `sys_read_at`, `sys_close`, `sys_ticks_ms` | Windows `mmdb_sys.tg`, Linux `mmdb_sys_linux.tg` (copy as `mmdb_sys.tg` next to the program) | `mmdb_sys.tg`, `mmdb_sys_linux.tg` |
+| Legacy 0.1: hex byte ranges, 24-bit trees, one database per process | `table_add`, `read_hex`, `mmdb_lookup_json_ipv4`, `mmdb_lookup_json_v6hex`, `mmdb_metadata_json` | `mmdb.tg` |
 ## Source ownership
 
-- `mmdb.tg`
+- `mmdb_reader/__init__.tg` (re-exports), `mmdb_reader/_reader.tg`, `mmdb_reader/_float.tg`
+- `mmdb_sys.tg`, `mmdb_sys_linux.tg` (file layer, one per platform)
+- `mmdb.tg` (legacy)
 
 ## Public API
+
+`mmdb_reader` (0.2): classes `MmReader` (`lookup`, `lookup_addr`, `record`, `record_json`, `lookup_json`, `lookup_value`, `close`, `u8`, `node`), `MmResult`, `MmVal` (`find`), `MmMeta`; functions `open_file(path)`, `open_file_cached(path, slots)`, `open_bytes(data)`, `parse_ip(text)`, `parse_decimal(s)`, `be_decimal(be)`, `value_json(v)`, `double_json(hi, lo)`, `float32_json(bits)`, `shortest_digits(f, e, p, min_e, kout)`; constants `MM_*`. `mmdb_sys`: `sys_open_read`, `sys_create`, `sys_size`, `sys_read_at`, `sys_write`, `sys_close`, `sys_ticks_ms`.
+
+Legacy `mmdb.tg` (0.1, unchanged):
 
 - `mmdb.tg` — `decimal_str(n: int)`
 - `mmdb.tg` — `decode_array_body(start_pos: int, count: int, data_base: int)`
@@ -54,4 +62,5 @@ Uses trusted caller-supplied byte ranges, 24-bit nodes and one database per proc
 
 ## Dependencies
 
-- `mmdb.tg` → `hexcodec`
+- `mmdb.tg` → `hexcodec` (tigr-bytesutil)
+- `mmdb_reader/_reader.tg` → `mmdb_sys`, `mmdb_reader/_float.tg`; no other module
