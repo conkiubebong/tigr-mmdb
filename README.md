@@ -1,6 +1,6 @@
 # tigr-mmdb
 
-MaxMind GeoIP2 `.mmdb` file reader for Tigr. Looks up IPv4 and IPv6 addresses against a local database and returns the matching record as a JSON string. Supports record sizes 24/28/32, all MaxMind data types, and is safe on damaged files.
+MaxMind DB (`.mmdb`) reader for Tigr, for GeoIP-style lookups. It reads the file in ranged pieces through a small page cache, handles record sizes 24, 28 and 32, IPv4 and IPv6 trees and all data types, and reports damaged files as errors. Tested on Windows x64 and Linux x64.
 
 ## Install
 
@@ -8,50 +8,32 @@ MaxMind GeoIP2 `.mmdb` file reader for Tigr. Looks up IPv4 and IPv6 addresses ag
 daomai install tigr-mmdb
 ```
 
+Linux programs need one extra file, see [Platforms](mmdb/docs/platforms.md).
+
 ## Quick start
 
+Put a database such as `GeoLite2-Country.mmdb` next to the program (no database ships with the module).
+
 ```tigr
-import mmdb
+from mmdb_reader import open_file, MmReader
 
-# Register the mmdb file bytes (hex-encoded) in the byte table.
-# node_count and data_base come from the file metadata.
-# mmdb.table_add(offset, length, hex_bytes)
+def main() -> None:
+    r: MmReader = open_file("GeoLite2-Country.mmdb")
+    if not r.ok:
+        print(r.error)
+        return
+    print(r.lookup_json("8.8.8.8"))    # "null" when the address has no record
+    r.close()
 
-# Look up an IPv4 address
-json_str = mmdb.mmdb_lookup_json_ipv4("8.8.8.8", node_count, data_base)
-print(json_str)  # {"continent":{"code":"NA",...},"country":{"iso_code":"US",...}}
-
-# Look up an IPv6 address (32 hex chars = 16 bytes, big-endian)
-json_str = mmdb.mmdb_lookup_json_v6hex("20010db80000000000000000000000001", node_count, data_base)
-
-# Read the database metadata
-meta_json = mmdb.mmdb_metadata_json(meta_start)
+main()
 ```
 
-## API
+## Imports
 
-### `table_add(off: int, length: int, hx: str) -> None`
-Register a byte range from the mmdb file (hex-encoded) in the in-memory byte table. Must be called before any lookup; in production one call covers the entire file.
+| Import | Gives | Page |
+|---|---|---|
+| `mmdb_reader` | the reader: open, look up, decode, JSON | [Quick start](mmdb/docs/quick-start.md), [Lookups](mmdb/docs/lookup.md), [Records](mmdb/docs/records.md) |
+| `mmdb_sys`, `mmdb_sys_linux` | the file layer for Windows and Linux | [Platforms](mmdb/docs/platforms.md) |
+| `mmdb` | the older 0.1 API over hex byte ranges (needs `tigr-bytesutil`) | [0.1 API](mmdb/docs/legacy.md) |
 
-### `mmdb_lookup_json_ipv4(ip: str, node_count: int, data_base: int) -> str`
-Look up a dotted-decimal IPv4 address (e.g. `"8.8.8.8"`). Returns the matching data record as a JSON string, or `"null"` when the address is not in the database.
-
-### `mmdb_lookup_json_v6hex(addr_hex32: str, node_count: int, data_base: int) -> str`
-Look up a 16-byte IPv6 address encoded as 32 lowercase hex characters. Returns the record as JSON or `"null"`.
-
-### `mmdb_metadata_json(meta_start: int) -> str`
-Decode the database metadata section starting at byte offset `meta_start`. Returns a JSON object with database type, description, IP version and build epoch.
-
-### `read_hex(offset: int, length: int) -> str`
-Read `length` bytes at `offset` from the registered byte table, returned as a lowercase hex string. Used internally by all decode functions.
-
-## Platform support
-
-| Platform | Status |
-|----------|--------|
-| Windows x64 | ✅ |
-| Linux x64 | ✅ |
-| Android ARM64 | ❌ |
-
-## License
-MIT or Apache-2.0 — see LICENSE files.
+Full index: [mmdb/docs/README.md](mmdb/docs/README.md). Licence: MIT or Apache-2.0; see also [LICENSE-UPSTREAM](mmdb/LICENSE-UPSTREAM).

@@ -1,5 +1,5 @@
-# Test for the split mmdb.tg module. Run from this directory with
-# tigr-bytesutil on TIGR_PATH (mmdb.tg imports hexcodec from there):
+# Test for the split mmdb module (mmdb/__init__.tg). Run from this directory with
+# tigr-bytesutil on TIGR_PATH (mmdb imports hexcodec from there):
 #
 #   $env:TIGR_PATH = "<new-repos>\tigr-bytesutil"
 #   tigr run test_mmdb.tg
