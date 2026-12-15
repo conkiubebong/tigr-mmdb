@@ -1,4 +1,4 @@
-"""Windows file layer of tigr-mmdb: ranged reads and sequential writes through kernel32.
+"""Windows file layer of tigr_mmdb: ranged reads and sequential writes through kernel32.
 
 This is the default `mmdb_sys` module. A Linux program puts a one-line file named `mmdb_sys.tg`
 next to its sources (local files win over installed modules):
@@ -6,7 +6,7 @@ next to its sources (local files win over installed modules):
     from mmdb_sys_linux import *
 
 The compiler cannot pick code by target (no `sys.platform`, no conditional import), so the
-two layers expose the same six functions and everything else in tigr-mmdb is platform neutral.
+two layers expose the same six functions and everything else in tigr_mmdb is platform neutral.
 Handles are plain ints; -1 means failure. Data is `list[int]` with values 0..255.
 """
 

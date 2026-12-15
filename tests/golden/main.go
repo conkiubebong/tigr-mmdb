@@ -1,4 +1,4 @@
-// Golden generator for tigr-mmdb tests (test tool only, not part of the module).
+// Golden generator for tigr_mmdb tests (test tool only, not part of the module).
 //
 //	go run . gen  <outdir>                      generate the small test databases and their golden TSV
 //	go run . real <file.mmdb> <rows> <out.tsv>  golden TSV for random addresses of an existing database

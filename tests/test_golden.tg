@@ -1,5 +1,5 @@
 # Golden test: every row of a TSV made by Go's maxminddb-golang v2 (tests/golden/main.go) is checked against
-# tigr-mmdb. Arguments: data=<dir> [real=<.mmdb> realtsv=<.tsv>]. Run through run_tests.ps1.
+# tigr_mmdb. Arguments: data=<dir> [real=<.mmdb> realtsv=<.tsv>]. Run through run_tests.ps1.
 import sys
 import fs
 from testkit import check, check_eq, check_str, finish, KIT

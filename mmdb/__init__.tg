@@ -11,7 +11,7 @@
 # (`size_from_ctrl_byte`/`extended_size`/`decode_pointer`). Also cross-checked
 # against the public MaxMind DB format spec.
 #
-# BYTES-TYPE WORKAROUND (same convention as tigr-binformat/tigr-ed25519):
+# BYTES-TYPE WORKAROUND (same convention as tigr_binformat/tigr_ed25519):
 # Tigr's native `bytes` type round-trips through a lossy-UTF-8 Rust String,
 # which corrupts arbitrary binary data (mmdb tree/data bytes are NOT valid
 # UTF-8 in general). All binary data here is a lowercase hex-encoded `str`.
@@ -60,18 +60,18 @@
 # gap above) or a list of mixed types. Workaround: every decode step returns
 # a single tagged `str` of the form "<next_byte_position>|<payload>" - plain
 # `str` rebinding inside a loop is fine (confirmed working, same pattern
-# tigr-binformat already uses for its parse loop).
+# tigr_binformat already uses for its parse loop).
 
 # ---------------------------------------------------------------------------
 # Hex/byte primitives (byte_to_hex / mmdb_hex_digit_value / mmdb_hex_byte_at / UTF-8
-# decode are the same convention already established in tigr-binformat).
+# decode are the same convention already established in tigr_binformat).
 # ---------------------------------------------------------------------------
 
 # IMPORT HYGIENE (2026-12-02): this file used to carry its own byte_to_hex,
 # hex_byte_len and utf8_encode_codepoint_hex (the last one unused), whose
-# names collided with tigr-bytesutil's canonical hexcodec.tg/strbytes.tg as
+# names collided with tigr_bytesutil's canonical hexcodec.tg/strbytes.tg as
 # soon as both were imported into one program (E0907). The encode side now
-# comes from tigr-bytesutil through TIGR_PATH. The DECODE side below is kept
+# comes from tigr_bytesutil through TIGR_PATH. The DECODE side below is kept
 # local and prefixed `mmdb_`, because it has drifted from the canonical
 # decoder: it indexes by BYTE position (not character position) and accepts
 # uppercase hex digits, and the byte table it reads is caller-supplied.

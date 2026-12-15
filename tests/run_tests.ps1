@@ -11,7 +11,7 @@ param([string]$Daomai = $(if ($env:DAOMAI) { $env:DAOMAI } else { 'daomai' }),
       [string]$RealDb = '', [string]$BytesUtil = '', [switch]$Rust, [switch]$NoLinux)
 $ErrorActionPreference = 'Continue'
 $root = Split-Path -Parent $PSScriptRoot
-$tmp = Join-Path ([IO.Path]::GetTempPath()) ('tigr-mmdb-tests-' + [Guid]::NewGuid().ToString('N'))
+$tmp = Join-Path ([IO.Path]::GetTempPath()) ('tigr_mmdb-tests-' + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Force $tmp | Out-Null
 Set-Location $root
 $fail = 0

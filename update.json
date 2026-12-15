@@ -1,6 +1,10 @@
 {
   "name": "tigr_mmdb",
   "description": "MaxMind DB (.mmdb) reader: file-backed ranged reads with a page cache, record sizes 24/28/32, IPv4 and IPv6 trees, all data types, safe on damaged files.",
+  "summary": "MaxMind DB (.mmdb) reader with ranged file reads and page cache; IPv4/IPv6 trees, record sizes 24/28/32, all data types, tolerant of damaged files.",
+  "domain": "database",
+  "use_when": "Use it to look up an IP address in a GeoIP or ASN .mmdb file; it cannot write or build mmdb files.",
+  "keywords": ["mmdb", "maxmind", "geoip", "geolite2", "ip lookup", "asn", "country"],
   "latest": "v0.3.0",
   "versions": {
     "v0.1.2": {

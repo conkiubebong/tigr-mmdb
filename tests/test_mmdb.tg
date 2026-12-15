@@ -1,7 +1,7 @@
 # Test for the split mmdb module (mmdb/__init__.tg). Run from this directory with
-# tigr-bytesutil on TIGR_PATH (mmdb imports hexcodec from there):
+# tigr_bytesutil on TIGR_PATH (mmdb imports hexcodec from there):
 #
-#   $env:TIGR_PATH = "<new-repos>\tigr-bytesutil"
+#   $env:TIGR_PATH = "<new-repos>\tigr_bytesutil"
 #   tigr run test_mmdb.tg
 #
 # (2026-12-02 import hygiene pass: this file used `import mmdb`, which the
