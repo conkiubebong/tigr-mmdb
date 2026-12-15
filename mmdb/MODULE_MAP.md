@@ -1,12 +1,12 @@
 # Module map
 
-Generated from the current .tg source tree for **tigr-mmdb**.
+Generated from the current .tg source tree for **tigr_mmdb**.
 
 - Distribution/import identifiers: `mmdb`, `mmdb_reader`, `mmdb_sys`
 
 ## Capabilities
 
-Install with `daomai install tigr-mmdb`. Imports: `mmdb_reader` (0.2 reader), `mmdb_sys` (file layer, Windows), `mmdb` (0.1 legacy API). Dependencies: `tigr-bytesutil` (legacy `mmdb` only). Verified targets: Windows x64 and Linux x64 (native builds). See the [documentation](docs/README.md).
+Install with `daomai install tigr_mmdb`. Imports: `mmdb_reader` (0.2 reader), `mmdb_sys` (file layer, Windows), `mmdb` (0.1 legacy API). Dependencies: `tigr_bytesutil` (legacy `mmdb` only). Verified targets: Windows x64 and Linux x64 (native builds). See the [documentation](docs/README.md).
 
 | Task | Public API | Source owner |
 | --- | --- | --- |
@@ -63,5 +63,5 @@ Legacy `mmdb/__init__.tg` (0.1, unchanged):
 
 ## Dependencies
 
-- `mmdb/__init__.tg` → `hexcodec` (tigr-bytesutil)
+- `mmdb/__init__.tg` → `hexcodec` (tigr_bytesutil)
 - `mmdb_reader/_reader.tg` → `mmdb_sys`, `mmdb_reader/_float.tg`; no other module

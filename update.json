@@ -1,5 +1,5 @@
 {
-  "name": "tigr-mmdb",
+  "name": "tigr_mmdb",
   "description": "MaxMind DB (.mmdb) reader: file-backed ranged reads with a page cache, record sizes 24/28/32, IPv4 and IPv6 trees, all data types, safe on damaged files.",
   "latest": "v0.2.0",
   "versions": {

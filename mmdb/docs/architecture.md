@@ -7,7 +7,7 @@ flowchart LR
     A[mmdb_reader/_reader.tg] --> S[mmdb_sys.tg]
     A --> F[mmdb_reader/_float.tg]
     S -. replaced on Linux by .-> L[mmdb_sys_linux.tg]
-    O[mmdb/__init__.tg, the 0.1 API] --> H[hexcodec from tigr-bytesutil]
+    O[mmdb/__init__.tg, the 0.1 API] --> H[hexcodec from tigr_bytesutil]
 ```
 
 `mmdb_reader/__init__.tg` re-exports the reader. The 0.1 API shares no code with it. Paths are relative to the repository root; see the [module map](../MODULE_MAP.md).
@@ -16,7 +16,7 @@ The reader follows the behaviour of `oschwald/maxminddb-golang` v2 and the Rust 
 
 ## Tests
 
-From a clone of the repository, with `tigr-bytesutil` cloned next to it:
+From a clone of the repository, with `tigr_bytesutil` cloned next to it:
 
 ```
 powershell -NoProfile -ExecutionPolicy Bypass -File tests\run_tests.ps1 -Daomai <path to daomai.exe>

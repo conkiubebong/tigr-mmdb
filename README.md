@@ -1,11 +1,11 @@
-# tigr-mmdb
+# tigr_mmdb
 
 MaxMind DB (`.mmdb`) reader for Tigr, for GeoIP-style lookups. It reads the file in ranged pieces through a small page cache, handles record sizes 24, 28 and 32, IPv4 and IPv6 trees and all data types, and reports damaged files as errors. Tested on Windows x64 and Linux x64.
 
 ## Install
 
 ```
-daomai install tigr-mmdb
+daomai install tigr_mmdb
 ```
 
 Linux programs need one extra file, see [Platforms](mmdb/docs/platforms.md).
@@ -34,6 +34,6 @@ main()
 |---|---|---|
 | `mmdb_reader` | the reader: open, look up, decode, JSON | [Quick start](mmdb/docs/quick-start.md), [Lookups](mmdb/docs/lookup.md), [Records](mmdb/docs/records.md) |
 | `mmdb_sys`, `mmdb_sys_linux` | the file layer for Windows and Linux | [Platforms](mmdb/docs/platforms.md) |
-| `mmdb` | the older 0.1 API over hex byte ranges (needs `tigr-bytesutil`) | [0.1 API](mmdb/docs/legacy.md) |
+| `mmdb` | the older 0.1 API over hex byte ranges (needs `tigr_bytesutil`) | [0.1 API](mmdb/docs/legacy.md) |
 
 Full index: [mmdb/docs/README.md](mmdb/docs/README.md). Licence: MIT or Apache-2.0; see also [LICENSE-UPSTREAM](mmdb/LICENSE-UPSTREAM).

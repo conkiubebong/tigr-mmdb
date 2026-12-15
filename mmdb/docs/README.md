@@ -1,4 +1,4 @@
-# tigr-mmdb documentation
+# tigr_mmdb documentation
 
 A reader for MaxMind DB (`.mmdb`) files, the format of the GeoIP and GeoLite databases. The module only reads: it does not write databases and ships none.
 

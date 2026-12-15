@@ -2,7 +2,7 @@
 
 The `mmdb` import is the first version of the reader, kept for programs that use it. New programs should use [`mmdb_reader`](quick-start.md).
 
-It does not open files. The program registers byte ranges of the database as hex text, and the functions read only from those ranges. It needs `tigr-bytesutil` and is tested on Windows x64.
+It does not open files. The program registers byte ranges of the database as hex text, and the functions read only from those ranges. It needs `tigr_bytesutil` and is tested on Windows x64.
 
 ## Functions
 

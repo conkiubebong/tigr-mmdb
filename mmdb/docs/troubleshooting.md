@@ -18,7 +18,7 @@
 
 ## Build problems
 
-**`module mmdb_reader not found`.** Run `daomai install tigr-mmdb` in the project. From a clone of the repository, pass `--path <repository root>`.
+**`module mmdb_reader not found`.** Run `daomai install tigr_mmdb` in the project. From a clone of the repository, pass `--path <repository root>`.
 
 **The program fails on Linux around `kernel32.dll`.** The Linux file layer is not selected. See [Platforms](platforms.md).
 

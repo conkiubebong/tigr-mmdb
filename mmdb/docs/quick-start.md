@@ -3,10 +3,10 @@
 ## Install
 
 ```
-daomai install tigr-mmdb
+daomai install tigr_mmdb
 ```
 
-The dependency `tigr-bytesutil` is installed with it. Only the [0.1 API](legacy.md) uses it.
+The dependency `tigr_bytesutil` is installed with it. Only the [0.1 API](legacy.md) uses it.
 
 ## Look up an address
 

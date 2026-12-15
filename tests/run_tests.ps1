@@ -1,4 +1,4 @@
-# Runs the tigr-mmdb tests from a clean checkout.
+# Runs the tigr_mmdb tests from a clean checkout.
 #   powershell -NoProfile -ExecutionPolicy Bypass -File tests\run_tests.ps1 [-Daomai PATH] [-RealDb FILE.mmdb]
 #                                                                           [-BytesUtil DIR] [-Rust] [-NoLinux]
 # 1. golden test, Windows x64 native build: tests/data/*.tsv were written by Go maxminddb-golang v2
@@ -6,7 +6,7 @@
 # 3. the same two tests built for Linux x64 and run in WSL (skipped with -NoLinux or without WSL)
 # 4. -RealDb FILE: Go writes a TSV for 6000 addresses of that database (needs Go), Tigr must match it
 # 5. -Rust: tests/golden/rust_check compares the Rust maxminddb crate with the Go rows (needs cargo)
-# 6. legacy 0.1 test through `daomai run` when tigr-bytesutil is found (-BytesUtil DIR, default ..\tigr-bytesutil)
+# 6. legacy 0.1 test through `daomai run` when tigr_bytesutil is found (-BytesUtil DIR, default ..\tigr_bytesutil)
 param([string]$Daomai = $(if ($env:DAOMAI) { $env:DAOMAI } else { 'daomai' }),
       [string]$RealDb = '', [string]$BytesUtil = '', [switch]$Rust, [switch]$NoLinux)
 $ErrorActionPreference = 'Continue'
@@ -72,11 +72,11 @@ if ($Rust) {
     } else { Write-Host 'SKIP rust_check: cargo not found' }
 }
 
-if ($BytesUtil -eq '' -and (Test-Path "$root\..\tigr-bytesutil")) { $BytesUtil = (Resolve-Path "$root\..\tigr-bytesutil").Path }
+if ($BytesUtil -eq '' -and (Test-Path "$root\..\tigr_bytesutil")) { $BytesUtil = (Resolve-Path "$root\..\tigr_bytesutil").Path }
 if ($BytesUtil -ne '') {
     Write-Host '== legacy test_mmdb (daomai run)'
     & $Daomai run --path $BytesUtil --path "$BytesUtil\bytes_utils\exports" --path $root tests\test_mmdb.tg | Select-Object -Last 4
-} else { Write-Host 'SKIP legacy test: tigr-bytesutil not found' }
+} else { Write-Host 'SKIP legacy test: tigr_bytesutil not found' }
 
 Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
 if ($fail -gt 0) { Write-Host "FAILED: $fail"; exit 1 }
